@@ -89,6 +89,18 @@ impl PlaybackMode {
             PlaybackMode::FromCurrent => "現在のところから",
         }
     }
+    pub fn to_reconnect_index(self) -> i32 {
+        match self {
+            PlaybackMode::FromCurrent => 0,
+            PlaybackMode::FromStart => 1,
+        }
+    }
+    pub fn from_reconnect_index(idx: i32) -> Self {
+        match idx {
+            1 => PlaybackMode::FromStart,
+            _ => PlaybackMode::FromCurrent,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +147,9 @@ pub struct AppConfig {
     pub playback_mode: PlaybackMode,
     pub auto_open_log: bool,
     pub auto_speed_up: bool,
+    pub auto_reconnect_freeze: bool,
+    pub freeze_timeout_secs: u64,
+    pub reconnect_playback_mode: PlaybackMode,
     pub wait_enter_while_typing: bool,
     pub wait_idle_while_pointing: bool,
     pub click_mode: ClickMode,
@@ -154,6 +169,9 @@ impl Default for AppConfig {
             playback_mode: PlaybackMode::FromStart,
             auto_open_log: true,
             auto_speed_up: false,
+            auto_reconnect_freeze: true,
+            freeze_timeout_secs: 50,
+            reconnect_playback_mode: PlaybackMode::FromCurrent,
             wait_enter_while_typing: true,
             wait_idle_while_pointing: true,
             click_mode: ClickMode::FocusAndRestore,
@@ -166,6 +184,7 @@ impl Default for AppConfig {
 impl AppConfig {
     pub fn sanitized(mut self) -> Self {
         self.target_table = self.target_table.clamp(1, 4);
+        self.freeze_timeout_secs = self.freeze_timeout_secs.clamp(15, 300);
         self.poll_interval_ms = self.poll_interval_ms.clamp(150, 5000);
         self
     }
@@ -173,7 +192,7 @@ impl AppConfig {
     pub fn to_json(&self) -> String {
         let c = self.clone().sanitized();
         format!(
-            "{{\n  \"app_mode\": \"{}\",\n  \"table_mode\": \"{}\",\n  \"target_table\": {},\n  \"friend_select_mode\": \"{}\",\n  \"target_friend_name\": \"{}\",\n  \"avoid_consecutive_friend\": {},\n  \"playback_mode\": \"{}\",\n  \"auto_open_log\": {},\n  \"auto_speed_up\": {},\n  \"wait_enter_while_typing\": {},\n  \"wait_idle_while_pointing\": {},\n  \"click_mode\": \"{}\",\n  \"prevent_sleep\": {},\n  \"poll_interval_ms\": {}\n}}\n",
+            "{{\n  \"app_mode\": \"{}\",\n  \"table_mode\": \"{}\",\n  \"target_table\": {},\n  \"friend_select_mode\": \"{}\",\n  \"target_friend_name\": \"{}\",\n  \"avoid_consecutive_friend\": {},\n  \"playback_mode\": \"{}\",\n  \"auto_open_log\": {},\n  \"auto_speed_up\": {},\n  \"auto_reconnect_freeze\": {},\n  \"freeze_timeout_secs\": {},\n  \"reconnect_playback_mode\": \"{}\",\n  \"wait_enter_while_typing\": {},\n  \"wait_idle_while_pointing\": {},\n  \"click_mode\": \"{}\",\n  \"prevent_sleep\": {},\n  \"poll_interval_ms\": {}\n}}\n",
             c.app_mode.as_str(),
             c.table_mode.as_str(),
             c.target_table,
@@ -183,6 +202,9 @@ impl AppConfig {
             c.playback_mode.as_str(),
             c.auto_open_log,
             c.auto_speed_up,
+            c.auto_reconnect_freeze,
+            c.freeze_timeout_secs,
+            c.reconnect_playback_mode.as_str(),
             c.wait_enter_while_typing,
             c.wait_idle_while_pointing,
             c.click_mode.as_str(),
@@ -219,6 +241,15 @@ impl AppConfig {
         }
         if let Some(v) = extract_json_bool(text, "auto_speed_up") {
             cfg.auto_speed_up = v;
+        }
+        if let Some(v) = extract_json_bool(text, "auto_reconnect_freeze") {
+            cfg.auto_reconnect_freeze = v;
+        }
+        if let Some(v) = extract_json_u64(text, "freeze_timeout_secs") {
+            cfg.freeze_timeout_secs = v.clamp(15, 300);
+        }
+        if let Some(v) = extract_json_string(text, "reconnect_playback_mode") {
+            cfg.reconnect_playback_mode = PlaybackMode::from_str(&v);
         }
         if let Some(v) = extract_json_bool(text, "wait_enter_while_typing") {
             cfg.wait_enter_while_typing = v;
@@ -336,6 +367,9 @@ mod tests {
             playback_mode: PlaybackMode::FromCurrent,
             auto_open_log: false,
             auto_speed_up: true,
+            auto_reconnect_freeze: false,
+            freeze_timeout_secs: 75,
+            reconnect_playback_mode: PlaybackMode::FromStart,
             wait_enter_while_typing: false,
             wait_idle_while_pointing: false,
             click_mode: ClickMode::FocusAndRestore,
@@ -356,9 +390,17 @@ mod tests {
         assert_eq!(fixed.playback_mode, PlaybackMode::FromStart);
         assert!(fixed.auto_open_log);
         assert!(!fixed.auto_speed_up);
+        assert!(fixed.auto_reconnect_freeze);
+        assert_eq!(fixed.freeze_timeout_secs, 50);
+        assert_eq!(fixed.reconnect_playback_mode, PlaybackMode::FromCurrent);
         assert!(fixed.wait_enter_while_typing);
         assert!(fixed.wait_idle_while_pointing);
         assert!(fixed.avoid_consecutive_friend);
+
+        let too_low = AppConfig::from_json("{ \"freeze_timeout_secs\": 5 }");
+        assert_eq!(too_low.freeze_timeout_secs, 15);
+        let too_high = AppConfig::from_json("{ \"freeze_timeout_secs\": 999 }");
+        assert_eq!(too_high.freeze_timeout_secs, 300);
 
         let legacy = AppConfig::from_json("{ \"click_mode\": \"smart_background\" }");
         assert_eq!(legacy.click_mode, ClickMode::FocusAndRestore);

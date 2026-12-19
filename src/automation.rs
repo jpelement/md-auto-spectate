@@ -6,7 +6,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::{AppConfig, AppMode, ClickMode, FriendSelectMode, TableMode};
 use crate::detector::{
-    detect_screen, ContentRect, Frame, FriendRow, FriendSignature, LogButtonState, ScreenState,
+    detect_screen, ContentRect, DuelBoardSnapshot, Frame, FriendRow, FriendSignature,
+    LogButtonState, ScreenState,
 };
 use crate::keyboard::{KeyboardMonitor, TypingWaitStatus};
 use crate::ocr::{matches_friend_name, recognize_friend_names};
@@ -68,6 +69,26 @@ pub enum PlannedAction {
         nx: f64,
         ny: f64,
     },
+    ClickDuelGear {
+        nx: f64,
+        ny: f64,
+    },
+    ClickGameSettingsEnd {
+        nx: f64,
+        ny: f64,
+    },
+    ClickEndSpectateYes {
+        nx: f64,
+        ny: f64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReconnectPhase {
+    None,
+    OpeningSettings { retries: u32 },
+    ConfirmingEnd,
+    Rejoining { since: Instant },
 }
 
 /// Pure state machine (unit-testable without Win32 windows).
@@ -82,6 +103,8 @@ pub struct StateMachine {
     last_auto_speed_setting: bool,
     pub last_friend_row_clicked: Option<u8>,
     pub friend_list_wait_since: Option<Instant>,
+    pub reconnect_phase: ReconnectPhase,
+    pub last_room_table: Option<u8>,
     pub spectate_count: u64,
     next_allowed_at: Option<Instant>,
 }
@@ -98,6 +121,8 @@ impl Default for StateMachine {
             last_auto_speed_setting: false,
             last_friend_row_clicked: None,
             friend_list_wait_since: None,
+            reconnect_phase: ReconnectPhase::None,
+            last_room_table: None,
             spectate_count: 0,
             next_allowed_at: None,
         }
@@ -115,6 +140,23 @@ impl StateMachine {
         self.next_allowed_at = Some(now + Duration::from_millis(ms));
     }
 
+    pub fn start_freeze_reconnect(&mut self) {
+        self.reconnect_phase = ReconnectPhase::OpeningSettings { retries: 0 };
+        self.next_allowed_at = None;
+    }
+
+    pub fn cancel_reconnect(&mut self) {
+        self.reconnect_phase = ReconnectPhase::None;
+    }
+
+    pub fn is_rejoining(&self, now: Instant) -> bool {
+        matches!(
+            self.reconnect_phase,
+            ReconnectPhase::Rejoining { since }
+                if now.duration_since(since) < Duration::from_secs(35)
+        )
+    }
+
     pub fn step_with_friend_pick(
         &mut self,
         state: &ScreenState,
@@ -122,6 +164,13 @@ impl StateMachine {
         now: Instant,
         picked_friend: Option<(u8, String, f64, f64)>,
     ) -> PlannedAction {
+        // Expire stale Rejoining state after 35s
+        if let ReconnectPhase::Rejoining { since } = self.reconnect_phase {
+            if now.duration_since(since) >= Duration::from_secs(35) {
+                self.reconnect_phase = ReconnectPhase::None;
+            }
+        }
+
         // Reset speed flag when user toggles auto_speed_up from OFF -> ON
         if cfg.auto_speed_up && !self.last_auto_speed_setting {
             self.speed_clicked_this_duel = false;
@@ -140,12 +189,28 @@ impl StateMachine {
             }
         }
 
+        // Transition reconnect phase when returning to Room / FriendList / Home after ending spectate
+        if matches!(
+            state,
+            ScreenState::Room { .. } | ScreenState::FriendList { .. } | ScreenState::Home { .. }
+        ) && matches!(self.reconnect_phase, ReconnectPhase::ConfirmingEnd)
+        {
+            self.reconnect_phase = ReconnectPhase::Rejoining { since: now };
+        }
+
+        if matches!(state, ScreenState::Finished) {
+            self.reconnect_phase = ReconnectPhase::None;
+        }
+
         if let ScreenState::InDuel {
             log_state,
             speed_active,
             ..
         } = state
         {
+            if matches!(self.reconnect_phase, ReconnectPhase::Rejoining { .. }) {
+                self.reconnect_phase = ReconnectPhase::None;
+            }
             if *log_state == LogButtonState::Open {
                 self.log_opened_this_duel = true;
             }
@@ -167,19 +232,52 @@ impl StateMachine {
 
         // Shared duel-lifecycle screens
         match state {
+            ScreenState::GameSettings => {
+                // CRITICAL SAFETY GUARD: never click 観戦終了 unless app initiated freeze reconnect.
+                if matches!(self.reconnect_phase, ReconnectPhase::OpeningSettings { .. }) {
+                    let (nx, ny) = ScreenState::game_settings_end_spectate_click();
+                    return PlannedAction::ClickGameSettingsEnd { nx, ny };
+                }
+                return PlannedAction::None;
+            }
+            ScreenState::EndSpectateConfirm => {
+                // CRITICAL SAFETY GUARD: never confirm はい unless app initiated freeze reconnect.
+                if matches!(
+                    self.reconnect_phase,
+                    ReconnectPhase::OpeningSettings { .. } | ReconnectPhase::ConfirmingEnd
+                ) {
+                    let (nx, ny) = ScreenState::end_spectate_confirm_yes_click();
+                    return PlannedAction::ClickEndSpectateYes { nx, ny };
+                }
+                return PlannedAction::None;
+            }
             ScreenState::SpectateDialog => {
-                let (nx, ny) = ScreenState::spectate_dialog_click(cfg.playback_mode);
-                return PlannedAction::ClickSpectateDialog {
-                    label: cfg.playback_mode.label(),
-                    nx,
-                    ny,
+                let (mode, label) = if self.is_rejoining(now) {
+                    let m = cfg.reconnect_playback_mode;
+                    let lbl = match m {
+                        crate::config::PlaybackMode::FromCurrent => "再接続: 現在のところから",
+                        crate::config::PlaybackMode::FromStart => "再接続: はじめから",
+                    };
+                    (m, lbl)
+                } else {
+                    (cfg.playback_mode, cfg.playback_mode.label())
                 };
+                let (nx, ny) = ScreenState::spectate_dialog_click(mode);
+                return PlannedAction::ClickSpectateDialog { label, nx, ny };
             }
             ScreenState::InDuel {
                 log_state,
                 speed_active,
                 ..
             } => {
+                if let ReconnectPhase::OpeningSettings { retries } = self.reconnect_phase {
+                    if retries < 3 {
+                        let (nx, ny) = ScreenState::duel_settings_gear_click();
+                        return PlannedAction::ClickDuelGear { nx, ny };
+                    } else {
+                        self.reconnect_phase = ReconnectPhase::None;
+                    }
+                }
                 if cfg.auto_open_log
                     && !self.log_opened_this_duel
                     && *log_state == LogButtonState::Closed
@@ -214,7 +312,19 @@ impl StateMachine {
             AppMode::Room => match state {
                 ScreenState::Room { tables } => {
                     let target = match cfg.table_mode {
-                        TableMode::Auto => tables.iter().find(|t| t.can_spectate),
+                        TableMode::Auto => {
+                            if self.is_rejoining(now) {
+                                self.last_room_table
+                                    .and_then(|last_idx| {
+                                        tables
+                                            .iter()
+                                            .find(|t| t.index == last_idx && t.can_spectate)
+                                    })
+                                    .or_else(|| tables.iter().find(|t| t.can_spectate))
+                            } else {
+                                tables.iter().find(|t| t.can_spectate)
+                            }
+                        }
                         TableMode::Specific => tables
                             .iter()
                             .find(|t| t.index == cfg.target_table && t.can_spectate),
@@ -277,7 +387,8 @@ impl StateMachine {
 
     pub fn on_action_executed(&mut self, action: &PlannedAction, now: Instant) {
         match action {
-            PlannedAction::ClickSpectateTable { .. } => {
+            PlannedAction::ClickSpectateTable { table_index, .. } => {
+                self.last_room_table = Some(*table_index);
                 self.set_cooldown(now, 900);
             }
             PlannedAction::ClickHomeFriendButton { .. } => {
@@ -299,6 +410,7 @@ impl StateMachine {
                 self.set_cooldown(now, 1000);
             }
             PlannedAction::ClickSpectateDialog { .. } => {
+                self.reconnect_phase = ReconnectPhase::None;
                 self.log_opened_this_duel = false;
                 self.log_retry_count = 0;
                 self.speed_clicked_this_duel = false;
@@ -316,8 +428,29 @@ impl StateMachine {
             PlannedAction::ClickNoticeOk { .. } => {
                 self.set_cooldown(now, 1000);
             }
+            PlannedAction::ClickDuelGear { .. } => {
+                if let ReconnectPhase::OpeningSettings { retries } = self.reconnect_phase {
+                    self.reconnect_phase = ReconnectPhase::OpeningSettings {
+                        retries: retries.saturating_add(1),
+                    };
+                }
+                self.set_cooldown(now, 1800);
+            }
+            PlannedAction::ClickGameSettingsEnd { .. } => {
+                self.reconnect_phase = ReconnectPhase::ConfirmingEnd;
+                self.set_cooldown(now, 1200);
+            }
+            PlannedAction::ClickEndSpectateYes { .. } => {
+                self.reconnect_phase = ReconnectPhase::Rejoining { since: now };
+                self.log_opened_this_duel = false;
+                self.log_retry_count = 0;
+                self.speed_clicked_this_duel = false;
+                self.speed_retry_count = 0;
+                self.set_cooldown(now, 2000);
+            }
             PlannedAction::ClickFinishedOk { .. } => {
                 self.spectate_count = self.spectate_count.saturating_add(1);
+                self.reconnect_phase = ReconnectPhase::None;
                 self.log_opened_this_duel = false;
                 self.log_retry_count = 0;
                 self.speed_clicked_this_duel = false;
@@ -605,6 +738,10 @@ fn worker_loop(shared: Arc<Mutex<SharedState>>, running: Arc<AtomicBool>) {
     let kb_monitor = KeyboardMonitor::start();
     let mut waiting_for_enter_logged = false;
     let mut waiting_for_pointer_logged = false;
+    let mut duel_baseline: Option<DuelBoardSnapshot> = None;
+    let mut last_duel_progress_at: Option<Instant> = None;
+    let mut unknown_since: Option<Instant> = None;
+    let mut last_auto_reconnect_setting = false;
 
     while running.load(Ordering::SeqCst) {
         let cfg = match shared.lock() {
@@ -694,18 +831,110 @@ fn worker_loop(shared: Arc<Mutex<SharedState>>, running: Arc<AtomicBool>) {
         }
 
         let now = Instant::now();
+
+        // Freeze detection tracker (resets outside InDuel, when disabled, or during sustained Unknown cutscenes)
+        if !cfg.auto_reconnect_freeze {
+            duel_baseline = None;
+            last_duel_progress_at = None;
+            unknown_since = None;
+            if matches!(
+                sm.reconnect_phase,
+                ReconnectPhase::OpeningSettings { .. } | ReconnectPhase::ConfirmingEnd
+            ) {
+                sm.cancel_reconnect();
+            }
+        } else {
+            if !last_auto_reconnect_setting {
+                duel_baseline = None;
+                last_duel_progress_at = None;
+            }
+            match &det.state {
+                ScreenState::InDuel { log_state, .. } => {
+                    unknown_since = None;
+                    let snap = DuelBoardSnapshot::capture(
+                        &cap.frame,
+                        &det.rect,
+                        *log_state == LogButtonState::Open,
+                    );
+                    if let (Some(prev), Some(last_at)) = (&duel_baseline, last_duel_progress_at) {
+                        if prev.has_significant_change(&snap) {
+                            duel_baseline = Some(snap);
+                            last_duel_progress_at = Some(now);
+                            if matches!(sm.reconnect_phase, ReconnectPhase::OpeningSettings { .. })
+                            {
+                                sm.cancel_reconnect();
+                                if let Ok(mut s) = shared.lock() {
+                                    s.push_log(
+                                        "試合の動きを再検出したため再接続をキャンセルしました。"
+                                            .to_string(),
+                                    );
+                                }
+                            }
+                        } else if matches!(sm.reconnect_phase, ReconnectPhase::None)
+                            && now.duration_since(last_at)
+                                >= Duration::from_secs(cfg.freeze_timeout_secs)
+                        {
+                            sm.start_freeze_reconnect();
+                            last_duel_progress_at = Some(now);
+                            if let Ok(mut s) = shared.lock() {
+                                s.push_log(format!(
+                                    "試合が{}秒間停止しているため再接続を試みます（再接続先: {}）...",
+                                    cfg.freeze_timeout_secs,
+                                    cfg.reconnect_playback_mode.label()
+                                ));
+                            }
+                        }
+                    } else {
+                        duel_baseline = Some(snap);
+                        last_duel_progress_at = Some(now);
+                    }
+                }
+                ScreenState::Unknown => {
+                    let started = *unknown_since.get_or_insert(now);
+                    if now.duration_since(started) >= Duration::from_millis(1500) {
+                        duel_baseline = None;
+                        last_duel_progress_at = None;
+                    }
+                }
+                ScreenState::Room { .. }
+                | ScreenState::FriendList { .. }
+                | ScreenState::Home { .. }
+                | ScreenState::SpectateDialog
+                | ScreenState::Finished
+                | ScreenState::GameSettings
+                | ScreenState::EndSpectateConfirm => {
+                    unknown_since = None;
+                    duel_baseline = None;
+                    last_duel_progress_at = None;
+                }
+                _ => {
+                    unknown_since = None;
+                }
+            }
+        }
+        last_auto_reconnect_setting = cfg.auto_reconnect_freeze;
+
         let picked_full = if cfg.app_mode == AppMode::Friend {
             if let ScreenState::FriendList { rows } = &det.state {
                 // Only run OCR after stability >= 1 so we don't spam during transitions
                 if sm.stable_count >= 1 {
+                    let (avoid_row, avoid_sig, avoid_name) = if sm.is_rejoining(now) {
+                        (None, None, None)
+                    } else {
+                        (
+                            sm.last_friend_row_clicked,
+                            last_friend_sig.as_ref(),
+                            last_friend_ocr_name.as_deref(),
+                        )
+                    };
                     select_friend_candidate(
                         &cap.frame,
                         &det.rect,
                         rows,
                         &cfg,
-                        sm.last_friend_row_clicked,
-                        last_friend_sig.as_ref(),
-                        last_friend_ocr_name.as_deref(),
+                        avoid_row,
+                        avoid_sig,
+                        avoid_name,
                         &mut ocr_cache,
                         &shared,
                     )
@@ -760,6 +989,15 @@ fn worker_loop(shared: Arc<Mutex<SharedState>>, running: Arc<AtomicBool>) {
                 }
                 PlannedAction::ClickNoticeOk { nx, ny } => {
                     ("通知ダイアログの「OK」".to_string(), *nx, *ny)
+                }
+                PlannedAction::ClickDuelGear { nx, ny } => {
+                    ("左上の歯車ボタン（ゲーム設定）".to_string(), *nx, *ny)
+                }
+                PlannedAction::ClickGameSettingsEnd { nx, ny } => {
+                    ("ゲーム設定の「観戦終了」".to_string(), *nx, *ny)
+                }
+                PlannedAction::ClickEndSpectateYes { nx, ny } => {
+                    ("観戦終了確認の「はい」".to_string(), *nx, *ny)
                 }
                 PlannedAction::None => unreachable!(),
             };
@@ -847,6 +1085,17 @@ fn worker_loop(shared: Arc<Mutex<SharedState>>, running: Arc<AtomicBool>) {
                     let transitioned = capture_window_bgra(win.hwnd)
                         .map(|after| did_action_succeed(&action, &detect_screen(&after.frame).state))
                         .unwrap_or(false);
+                    if matches!(
+                        action,
+                        PlannedAction::ClickOpenLog { .. }
+                            | PlannedAction::ClickSpeedButton { .. }
+                            | PlannedAction::ClickSpectateDialog { .. }
+                            | PlannedAction::ClickFinishedOk { .. }
+                            | PlannedAction::ClickEndSpectateYes { .. }
+                    ) {
+                        duel_baseline = None;
+                        last_duel_progress_at = None;
+                    }
                     sm.on_action_executed(&action, Instant::now());
                     if let Ok(mut s) = shared.lock() {
                         s.spectate_count = sm.spectate_count;
@@ -950,6 +1199,11 @@ fn is_action_still_valid(action: &PlannedAction, state: &ScreenState) -> bool {
         ),
         PlannedAction::ClickFinishedOk { .. } => matches!(state, ScreenState::Finished),
         PlannedAction::ClickNoticeOk { .. } => matches!(state, ScreenState::NoticeOkDialog),
+        PlannedAction::ClickDuelGear { .. } => matches!(state, ScreenState::InDuel { .. }),
+        PlannedAction::ClickGameSettingsEnd { .. } => matches!(state, ScreenState::GameSettings),
+        PlannedAction::ClickEndSpectateYes { .. } => {
+            matches!(state, ScreenState::EndSpectateConfirm)
+        }
         PlannedAction::None => false,
     }
 }
@@ -985,6 +1239,13 @@ fn did_action_succeed(action: &PlannedAction, after: &ScreenState) -> bool {
         ),
         PlannedAction::ClickFinishedOk { .. } => !matches!(after, ScreenState::Finished),
         PlannedAction::ClickNoticeOk { .. } => !matches!(after, ScreenState::NoticeOkDialog),
+        PlannedAction::ClickDuelGear { .. } => matches!(after, ScreenState::GameSettings),
+        PlannedAction::ClickGameSettingsEnd { .. } => {
+            matches!(after, ScreenState::EndSpectateConfirm)
+        }
+        PlannedAction::ClickEndSpectateYes { .. } => {
+            !matches!(after, ScreenState::EndSpectateConfirm)
+        }
         PlannedAction::None => true,
     }
 }
@@ -1491,5 +1752,115 @@ mod tests {
         )
         .unwrap();
         assert_eq!(pick_only.0, 1);
+    }
+
+    #[test]
+    fn manual_game_settings_ignored_when_not_reconnecting() {
+        let t0 = Instant::now();
+        for mode in [AppMode::Room, AppMode::Friend] {
+            let mut sm = StateMachine::default();
+            let mut cfg = AppConfig::default();
+            cfg.app_mode = mode;
+
+            assert_eq!(sm.step(&ScreenState::GameSettings, &cfg, t0), PlannedAction::None);
+            assert_eq!(sm.step(&ScreenState::GameSettings, &cfg, t0), PlannedAction::None);
+            assert_eq!(sm.step(&ScreenState::EndSpectateConfirm, &cfg, t0), PlannedAction::None);
+            assert_eq!(sm.step(&ScreenState::EndSpectateConfirm, &cfg, t0), PlannedAction::None);
+        }
+    }
+
+    #[test]
+    fn freeze_reconnect_lifecycle_and_playback_override() {
+        let mut sm = StateMachine::default();
+        let mut cfg = AppConfig::default();
+        cfg.app_mode = AppMode::Room;
+        cfg.table_mode = TableMode::Auto;
+        cfg.playback_mode = PlaybackMode::FromStart;
+        cfg.reconnect_playback_mode = PlaybackMode::FromCurrent;
+        let t0 = Instant::now();
+
+        // Record that we entered TABLE 2
+        let room = sample_room(&[1, 2]);
+        assert_eq!(sm.step(&room, &cfg, t0), PlannedAction::None);
+        let a_tbl = sm.step(&room, &cfg, t0);
+        sm.on_action_executed(&a_tbl, t0);
+        sm.last_room_table = Some(2);
+
+        // Normal SpectateDialog uses playback_mode (FromStart)
+        let t1 = t0 + Duration::from_secs(2);
+        assert_eq!(sm.step(&ScreenState::SpectateDialog, &cfg, t1), PlannedAction::None);
+        let a_norm = sm.step(&ScreenState::SpectateDialog, &cfg, t1);
+        assert!(matches!(
+            a_norm,
+            PlannedAction::ClickSpectateDialog {
+                label: "はじめから",
+                ..
+            }
+        ));
+        sm.on_action_executed(&a_norm, t1);
+
+        // Trigger freeze reconnect while InDuel
+        let t2 = t1 + Duration::from_secs(52);
+        let duel = ScreenState::InDuel {
+            log_state: LogButtonState::Open,
+            ncc_closed: 0.1,
+            ncc_open: 0.9,
+            speed_active: true,
+        };
+        sm.start_freeze_reconnect();
+        assert_eq!(sm.step(&duel, &cfg, t2), PlannedAction::None);
+        let a_gear = sm.step(&duel, &cfg, t2);
+        assert!(matches!(a_gear, PlannedAction::ClickDuelGear { .. }));
+        sm.on_action_executed(&a_gear, t2);
+
+        // GameSettings -> click 観戦終了
+        let t3 = t2 + Duration::from_secs(2);
+        assert_eq!(sm.step(&ScreenState::GameSettings, &cfg, t3), PlannedAction::None);
+        let a_end = sm.step(&ScreenState::GameSettings, &cfg, t3);
+        assert!(matches!(a_end, PlannedAction::ClickGameSettingsEnd { .. }));
+        sm.on_action_executed(&a_end, t3);
+
+        // EndSpectateConfirm -> click はい -> transitions to Rejoining
+        let t4 = t3 + Duration::from_secs(2);
+        assert_eq!(sm.step(&ScreenState::EndSpectateConfirm, &cfg, t4), PlannedAction::None);
+        let a_yes = sm.step(&ScreenState::EndSpectateConfirm, &cfg, t4);
+        assert!(matches!(a_yes, PlannedAction::ClickEndSpectateYes { .. }));
+        sm.on_action_executed(&a_yes, t4);
+        assert!(sm.is_rejoining(t4));
+
+        // Room prefers last_room_table (TABLE 2) even though TABLE 1 is also open
+        let t5 = t4 + Duration::from_secs(3);
+        assert_eq!(sm.step(&room, &cfg, t5), PlannedAction::None);
+        let a_rejoin_tbl = sm.step(&room, &cfg, t5);
+        assert!(matches!(
+            a_rejoin_tbl,
+            PlannedAction::ClickSpectateTable { table_index: 2, .. }
+        ));
+        sm.on_action_executed(&a_rejoin_tbl, t5);
+
+        // SpectateDialog during Rejoining uses reconnect_playback_mode (FromCurrent)
+        let t6 = t5 + Duration::from_secs(2);
+        assert_eq!(sm.step(&ScreenState::SpectateDialog, &cfg, t6), PlannedAction::None);
+        let a_rejoin_dlg = sm.step(&ScreenState::SpectateDialog, &cfg, t6);
+        assert!(matches!(
+            a_rejoin_dlg,
+            PlannedAction::ClickSpectateDialog {
+                label: "再接続: 現在のところから",
+                ..
+            }
+        ));
+        sm.on_action_executed(&a_rejoin_dlg, t6);
+        assert_eq!(sm.reconnect_phase, ReconnectPhase::None);
+
+        // Subsequent normal SpectateDialog returns to playback_mode (FromStart)
+        let t7 = t6 + Duration::from_secs(3);
+        let a_after = sm.step(&ScreenState::SpectateDialog, &cfg, t7);
+        assert!(matches!(
+            a_after,
+            PlannedAction::ClickSpectateDialog {
+                label: "はじめから",
+                ..
+            }
+        ));
     }
 }

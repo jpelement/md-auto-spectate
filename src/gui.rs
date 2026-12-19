@@ -24,6 +24,9 @@ const ID_RADIO_PLAY_START: usize = 104;
 const ID_RADIO_PLAY_CUR: usize = 105;
 const ID_CHK_AUTO_LOG: usize = 106;
 const ID_CHK_AUTO_SPEED: usize = 112;
+const ID_CHK_AUTO_RECONNECT: usize = 115;
+const ID_EDIT_FREEZE_SECS: usize = 116;
+const ID_COMBO_RECONNECT_PLAY: usize = 117;
 const ID_CHK_WAIT_ENTER: usize = 113;
 const ID_CHK_WAIT_POINTER: usize = 114;
 const ID_CHK_PREVENT_SLEEP: usize = 107;
@@ -66,6 +69,9 @@ struct AppUi {
     radio_play_cur: HWND,
     chk_auto_log: HWND,
     chk_auto_speed: HWND,
+    chk_auto_reconnect: HWND,
+    edit_freeze_secs: HWND,
+    combo_reconnect_play: HWND,
     chk_wait_enter: HWND,
     chk_wait_pointer: HWND,
     chk_prevent_sleep: HWND,
@@ -253,6 +259,9 @@ impl AppUi {
                 },
             );
             EnableWindow(self.btn_scan_friends, TRUE);
+            let reconnect_on = if cfg.auto_reconnect_freeze { TRUE } else { FALSE };
+            EnableWindow(self.edit_freeze_secs, reconnect_on);
+            EnableWindow(self.combo_reconnect_play, reconnect_on);
         }
     }
 
@@ -278,6 +287,20 @@ impl AppUi {
         };
         let auto_open_log = is_checked(self.chk_auto_log);
         let auto_speed_up = is_checked(self.chk_auto_speed);
+        let auto_reconnect_freeze = is_checked(self.chk_auto_reconnect);
+        let prev_freeze_secs = self
+            .controller
+            .shared
+            .lock()
+            .map(|s| s.config.freeze_timeout_secs)
+            .unwrap_or(50);
+        let freeze_raw = get_text(self.edit_freeze_secs).trim().to_string();
+        let freeze_timeout_secs = match freeze_raw.parse::<u64>() {
+            Ok(v) if v >= 15 => v.clamp(15, 300),
+            _ => prev_freeze_secs,
+        };
+        let reconnect_playback_mode =
+            PlaybackMode::from_reconnect_index(get_combo_sel(self.combo_reconnect_play));
         let wait_enter_while_typing = is_checked(self.chk_wait_enter);
         let wait_idle_while_pointing = is_checked(self.chk_wait_pointer);
         let prevent_sleep = is_checked(self.chk_prevent_sleep);
@@ -299,6 +322,9 @@ impl AppUi {
             playback_mode,
             auto_open_log,
             auto_speed_up,
+            auto_reconnect_freeze,
+            freeze_timeout_secs,
+            reconnect_playback_mode,
             wait_enter_while_typing,
             wait_idle_while_pointing,
             click_mode,
@@ -306,6 +332,21 @@ impl AppUi {
             poll_interval_ms,
         }
         .sanitized()
+    }
+
+    fn normalize_freeze_secs_control(&mut self) {
+        let raw = get_text(self.edit_freeze_secs).trim().to_string();
+        let normalized = match raw.parse::<u64>() {
+            Ok(v) => v.clamp(15, 300),
+            Err(_) => 50,
+        };
+        let normalized_str = normalized.to_string();
+        if raw != normalized_str {
+            self.suppress_events = true;
+            set_text(self.edit_freeze_secs, &normalized_str);
+            self.suppress_events = false;
+        }
+        self.apply_config_change();
     }
 
     fn apply_config_change(&mut self) {
@@ -491,13 +532,17 @@ unsafe extern "system" fn wnd_proc(
                     | (ID_RADIO_PLAY_CUR, BN_CLICKED)
                     | (ID_CHK_AUTO_LOG, BN_CLICKED)
                     | (ID_CHK_AUTO_SPEED, BN_CLICKED)
+                    | (ID_CHK_AUTO_RECONNECT, BN_CLICKED)
                     | (ID_CHK_WAIT_ENTER, BN_CLICKED)
                     | (ID_CHK_WAIT_POINTER, BN_CLICKED)
                     | (ID_CHK_PREVENT_SLEEP, BN_CLICKED)
                     | (ID_COMBO_TABLE, CBN_SELCHANGE)
+                    | (ID_COMBO_RECONNECT_PLAY, CBN_SELCHANGE)
                     | (ID_COMBO_CLICK_MODE, CBN_SELCHANGE)
                     | (ID_COMBO_SCANNED_FRIENDS, CBN_SELCHANGE)
                     | (ID_EDIT_FRIEND_NAME, EN_CHANGE)
+                    | (ID_EDIT_FREEZE_SECS, EN_CHANGE)
+                    | (ID_EDIT_FREEZE_SECS, EN_KILLFOCUS)
                     | (ID_BTN_SCAN_FRIENDS, BN_CLICKED)
                     | (ID_BTN_TOGGLE, BN_CLICKED)
                     | (ID_BTN_DIAG, BN_CLICKED)
@@ -509,27 +554,36 @@ unsafe extern "system" fn wnd_proc(
             APP_UI.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(ui) = guard.as_mut() {
-                        match id {
-                            ID_RADIO_TABLE_AUTO
-                            | ID_RADIO_TABLE_SPEC
-                            | ID_RADIO_FRIEND_RAND
-                            | ID_RADIO_FRIEND_NAME
-                            | ID_CHK_AVOID_CONSECUTIVE
-                            | ID_RADIO_PLAY_START
-                            | ID_RADIO_PLAY_CUR
-                            | ID_CHK_AUTO_LOG
-                            | ID_CHK_AUTO_SPEED
-                            | ID_CHK_WAIT_ENTER
-                            | ID_CHK_WAIT_POINTER
-                            | ID_CHK_PREVENT_SLEEP
-                            | ID_COMBO_TABLE
-                            | ID_COMBO_CLICK_MODE
-                            | ID_EDIT_FRIEND_NAME => ui.apply_config_change(),
-                            ID_COMBO_SCANNED_FRIENDS => ui.on_pick_scanned_friend(),
-                            ID_BTN_SCAN_FRIENDS => ui.controller.scan_friends_now(),
-                            ID_BTN_TOGGLE => ui.toggle_running(),
-                            ID_BTN_DIAG => ui.controller.diagnose_now(),
-                            ID_BTN_CLEAR => ui.clear_logs(),
+                        match (id, code) {
+                            (ID_EDIT_FREEZE_SECS, EN_KILLFOCUS) => {
+                                ui.normalize_freeze_secs_control()
+                            }
+                            (ID_COMBO_SCANNED_FRIENDS, _) => ui.on_pick_scanned_friend(),
+                            (ID_BTN_SCAN_FRIENDS, _) => ui.controller.scan_friends_now(),
+                            (ID_BTN_TOGGLE, _) => ui.toggle_running(),
+                            (ID_BTN_DIAG, _) => ui.controller.diagnose_now(),
+                            (ID_BTN_CLEAR, _) => ui.clear_logs(),
+                            (
+                                ID_RADIO_TABLE_AUTO
+                                | ID_RADIO_TABLE_SPEC
+                                | ID_RADIO_FRIEND_RAND
+                                | ID_RADIO_FRIEND_NAME
+                                | ID_CHK_AVOID_CONSECUTIVE
+                                | ID_RADIO_PLAY_START
+                                | ID_RADIO_PLAY_CUR
+                                | ID_CHK_AUTO_LOG
+                                | ID_CHK_AUTO_SPEED
+                                | ID_CHK_AUTO_RECONNECT
+                                | ID_CHK_WAIT_ENTER
+                                | ID_CHK_WAIT_POINTER
+                                | ID_CHK_PREVENT_SLEEP
+                                | ID_COMBO_TABLE
+                                | ID_COMBO_RECONNECT_PLAY
+                                | ID_COMBO_CLICK_MODE
+                                | ID_EDIT_FRIEND_NAME
+                                | ID_EDIT_FREEZE_SECS,
+                                _,
+                            ) => ui.apply_config_change(),
                             _ => {}
                         }
                     }
@@ -566,6 +620,7 @@ unsafe extern "system" fn wnd_proc(
             APP_UI.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(ui) = guard.as_mut() {
+                        ui.normalize_freeze_secs_control();
                         let _ = ui.read_config_from_controls().save_to_path(&ui.config_path);
                         ui.controller.stop("アプリ終了のため停止しました。");
                         set_prevent_sleep(false);
@@ -630,7 +685,7 @@ pub fn run_app() {
 
     let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     let client_w = scale(540, dpi);
-    let client_h = scale(762, dpi);
+    let client_h = scale(776, dpi);
     let mut rc = RECT {
         left: 0,
         top: 0,
@@ -673,15 +728,15 @@ pub fn run_app() {
     let config = AppConfig::load_from_path(&config_path);
 
     // Status group
-    create_child(hwnd, "BUTTON", "ステータス", BS_GROUPBOX, 0, 14, 10, 512, 104, 0, font_bold, dpi);
-    create_child(hwnd, "STATIC", "稼働状態:", SS_LEFT, 0, 28, 32, 86, 20, 0, font_normal, dpi);
-    let lbl_run = create_child(hwnd, "STATIC", "停止中", SS_LEFT, 0, 118, 32, 392, 20, 0, font_bold, dpi);
-    create_child(hwnd, "STATIC", "ゲーム画面:", SS_LEFT, 0, 28, 52, 86, 20, 0, font_normal, dpi);
-    let lbl_win = create_child(hwnd, "STATIC", "未検出（「今の画面を診断」で確認できます）", SS_LEFT, 0, 118, 52, 392, 20, 0, font_normal, dpi);
-    create_child(hwnd, "STATIC", "認識画面:", SS_LEFT, 0, 28, 72, 86, 20, 0, font_normal, dpi);
-    let lbl_screen = create_child(hwnd, "STATIC", "待機中", SS_LEFT, 0, 118, 72, 392, 20, 0, font_normal, dpi);
-    create_child(hwnd, "STATIC", "観戦完了数:", SS_LEFT, 0, 28, 92, 86, 20, 0, font_normal, dpi);
-    let lbl_count = create_child(hwnd, "STATIC", "0 回", SS_LEFT, 0, 118, 92, 392, 20, 0, font_normal, dpi);
+    create_child(hwnd, "BUTTON", "ステータス", BS_GROUPBOX, 0, 14, 8, 512, 98, 0, font_bold, dpi);
+    create_child(hwnd, "STATIC", "稼働状態:", SS_LEFT, 0, 28, 28, 86, 18, 0, font_normal, dpi);
+    let lbl_run = create_child(hwnd, "STATIC", "停止中", SS_LEFT, 0, 118, 28, 392, 18, 0, font_bold, dpi);
+    create_child(hwnd, "STATIC", "ゲーム画面:", SS_LEFT, 0, 28, 47, 86, 18, 0, font_normal, dpi);
+    let lbl_win = create_child(hwnd, "STATIC", "未検出（「今の画面を診断」で確認できます）", SS_LEFT, 0, 118, 47, 392, 18, 0, font_normal, dpi);
+    create_child(hwnd, "STATIC", "認識画面:", SS_LEFT, 0, 28, 66, 86, 18, 0, font_normal, dpi);
+    let lbl_screen = create_child(hwnd, "STATIC", "待機中", SS_LEFT, 0, 118, 66, 392, 18, 0, font_normal, dpi);
+    create_child(hwnd, "STATIC", "観戦完了数:", SS_LEFT, 0, 28, 85, 86, 18, 0, font_normal, dpi);
+    let lbl_count = create_child(hwnd, "STATIC", "0 回", SS_LEFT, 0, 118, 85, 392, 18, 0, font_normal, dpi);
 
     // Mode TabControl (header strip + page controls below)
     let tab_mode = create_child(
@@ -691,9 +746,9 @@ pub fn run_app() {
         WS_TABSTOP,
         0,
         14,
-        122,
+        112,
         512,
-        162,
+        156,
         ID_TAB_MODE,
         font_bold,
         dpi,
@@ -702,7 +757,7 @@ pub fn run_app() {
     insert_tab_item(tab_mode, 1, "  フレンド観戦  ");
 
     // Tab 0: Room Match Controls (sibling windows placed inside the tab client area)
-    let grp_room = create_child(hwnd, "BUTTON", "観戦する卓", BS_GROUPBOX, 0, 26, 154, 488, 92, 0, font_bold, dpi);
+    let grp_room = create_child(hwnd, "BUTTON", "観戦する卓", BS_GROUPBOX, 0, 26, 142, 488, 92, 0, font_bold, dpi);
     let radio_table_auto = create_child(
         hwnd,
         "BUTTON",
@@ -710,7 +765,7 @@ pub fn run_app() {
         BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP,
         0,
         40,
-        178,
+        166,
         280,
         22,
         ID_RADIO_TABLE_AUTO,
@@ -724,7 +779,7 @@ pub fn run_app() {
         BS_AUTORADIOBUTTON | WS_TABSTOP,
         0,
         40,
-        208,
+        196,
         118,
         22,
         ID_RADIO_TABLE_SPEC,
@@ -738,7 +793,7 @@ pub fn run_app() {
         CBS_DROPDOWNLIST | CBS_HASSTRINGS | WS_TABSTOP | WS_VSCROLL,
         0,
         160,
-        206,
+        194,
         126,
         140,
         ID_COMBO_TABLE,
@@ -756,7 +811,7 @@ pub fn run_app() {
         BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP,
         0,
         28,
-        156,
+        144,
         360,
         22,
         ID_RADIO_FRIEND_RAND,
@@ -770,7 +825,7 @@ pub fn run_app() {
         BS_AUTORADIOBUTTON | WS_TABSTOP,
         0,
         28,
-        180,
+        168,
         390,
         22,
         ID_RADIO_FRIEND_NAME,
@@ -784,9 +839,9 @@ pub fn run_app() {
         ES_AUTOHSCROLL | WS_TABSTOP | WS_BORDER,
         WS_EX_CLIENTEDGE,
         44,
-        203,
+        191,
         466,
-        23,
+        22,
         ID_EDIT_FRIEND_NAME,
         font_normal,
         dpi,
@@ -798,7 +853,7 @@ pub fn run_app() {
         BS_PUSHBUTTON | WS_TABSTOP,
         0,
         44,
-        229,
+        217,
         136,
         24,
         ID_BTN_SCAN_FRIENDS,
@@ -812,7 +867,7 @@ pub fn run_app() {
         CBS_DROPDOWNLIST | CBS_HASSTRINGS | WS_TABSTOP | WS_VSCROLL,
         0,
         186,
-        230,
+        218,
         324,
         160,
         ID_COMBO_SCANNED_FRIENDS,
@@ -828,9 +883,9 @@ pub fn run_app() {
         BS_AUTOCHECKBOX | WS_TABSTOP,
         0,
         28,
-        256,
+        244,
         472,
-        22,
+        20,
         ID_CHK_AVOID_CONSECUTIVE,
         font_normal,
         dpi,
@@ -858,8 +913,8 @@ pub fn run_app() {
     }
 
     // Shared settings group
-    create_child(hwnd, "BUTTON", "観戦共通設定（ルーム・フレンド両対応）", BS_GROUPBOX, 0, 14, 292, 512, 232, 0, font_bold, dpi);
-    create_child(hwnd, "STATIC", "再生位置:", SS_LEFT, 0, 28, 316, 74, 20, 0, font_normal, dpi);
+    create_child(hwnd, "BUTTON", "観戦共通設定（ルーム・フレンド両対応）", BS_GROUPBOX, 0, 14, 274, 512, 276, 0, font_bold, dpi);
+    create_child(hwnd, "STATIC", "再生位置:", SS_LEFT, 0, 28, 294, 74, 18, 0, font_normal, dpi);
     let radio_play_start = create_child(
         hwnd,
         "BUTTON",
@@ -867,7 +922,7 @@ pub fn run_app() {
         BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP,
         0,
         106,
-        314,
+        292,
         120,
         22,
         ID_RADIO_PLAY_START,
@@ -881,7 +936,7 @@ pub fn run_app() {
         BS_AUTORADIOBUTTON | WS_TABSTOP,
         0,
         240,
-        314,
+        292,
         160,
         22,
         ID_RADIO_PLAY_CUR,
@@ -895,9 +950,9 @@ pub fn run_app() {
         BS_AUTOCHECKBOX | WS_TABSTOP,
         0,
         28,
-        342,
+        318,
         440,
-        22,
+        20,
         ID_CHK_AUTO_LOG,
         font_normal,
         dpi,
@@ -909,13 +964,59 @@ pub fn run_app() {
         BS_AUTOCHECKBOX | WS_TABSTOP,
         0,
         28,
-        366,
+        340,
         440,
-        22,
+        20,
         ID_CHK_AUTO_SPEED,
         font_normal,
         dpi,
     );
+    let chk_auto_reconnect = create_child(
+        hwnd,
+        "BUTTON",
+        "観戦フリーズ時に自動再接続する",
+        BS_AUTOCHECKBOX | WS_TABSTOP,
+        0,
+        28,
+        362,
+        230,
+        20,
+        ID_CHK_AUTO_RECONNECT,
+        font_normal,
+        dpi,
+    );
+    create_child(hwnd, "STATIC", "停止時間:", SS_LEFT, 0, 262, 363, 58, 18, 0, font_normal, dpi);
+    let edit_freeze_secs = create_child(
+        hwnd,
+        "EDIT",
+        "50",
+        ES_NUMBER | ES_CENTER | WS_TABSTOP | WS_BORDER,
+        WS_EX_CLIENTEDGE,
+        322,
+        360,
+        46,
+        22,
+        ID_EDIT_FREEZE_SECS,
+        font_normal,
+        dpi,
+    );
+    create_child(hwnd, "STATIC", "秒 (15〜300)", SS_LEFT, 0, 372, 363, 100, 18, 0, font_normal, dpi);
+    create_child(hwnd, "STATIC", "再接続時の再生位置:", SS_LEFT, 0, 44, 387, 122, 18, 0, font_normal, dpi);
+    let combo_reconnect_play = create_child(
+        hwnd,
+        "COMBOBOX",
+        "",
+        CBS_DROPDOWNLIST | CBS_HASSTRINGS | WS_TABSTOP | WS_VSCROLL,
+        0,
+        170,
+        384,
+        170,
+        100,
+        ID_COMBO_RECONNECT_PLAY,
+        font_normal,
+        dpi,
+    );
+    add_combo_items(combo_reconnect_play, &["現在のところから", "はじめから"]);
     let chk_wait_enter = create_child(
         hwnd,
         "BUTTON",
@@ -923,9 +1024,9 @@ pub fn run_app() {
         BS_AUTOCHECKBOX | WS_TABSTOP,
         0,
         28,
-        390,
+        414,
         472,
-        22,
+        20,
         ID_CHK_WAIT_ENTER,
         font_normal,
         dpi,
@@ -937,9 +1038,9 @@ pub fn run_app() {
         BS_AUTOCHECKBOX | WS_TABSTOP,
         0,
         28,
-        414,
+        436,
         472,
-        22,
+        20,
         ID_CHK_WAIT_POINTER,
         font_normal,
         dpi,
@@ -951,14 +1052,14 @@ pub fn run_app() {
         BS_AUTOCHECKBOX | WS_TABSTOP,
         0,
         28,
-        438,
+        458,
         440,
-        22,
+        20,
         ID_CHK_PREVENT_SLEEP,
         font_normal,
         dpi,
     );
-    create_child(hwnd, "STATIC", "裏画面での操作方式:", SS_LEFT, 0, 28, 464, 160, 18, 0, font_normal, dpi);
+    create_child(hwnd, "STATIC", "裏画面での操作方式:", SS_LEFT, 0, 28, 484, 160, 18, 0, font_normal, dpi);
     let combo_click_mode = create_child(
         hwnd,
         "COMBOBOX",
@@ -966,7 +1067,7 @@ pub fn run_app() {
         CBS_DROPDOWNLIST | CBS_HASSTRINGS | WS_TABSTOP | WS_VSCROLL,
         0,
         28,
-        484,
+        504,
         482,
         120,
         ID_COMBO_CLICK_MODE,
@@ -989,9 +1090,9 @@ pub fn run_app() {
         BS_DEFPUSHBUTTON | WS_TABSTOP,
         0,
         14,
-        532,
+        558,
         204,
-        34,
+        32,
         ID_BTN_TOGGLE,
         font_bold,
         dpi,
@@ -1003,9 +1104,9 @@ pub fn run_app() {
         BS_PUSHBUTTON | WS_TABSTOP,
         0,
         228,
-        532,
+        558,
         148,
-        34,
+        32,
         ID_BTN_DIAG,
         font_normal,
         dpi,
@@ -1017,16 +1118,16 @@ pub fn run_app() {
         BS_PUSHBUTTON | WS_TABSTOP,
         0,
         386,
-        532,
+        558,
         140,
-        34,
+        32,
         ID_BTN_CLEAR,
         font_normal,
         dpi,
     );
 
     // Log view
-    create_child(hwnd, "STATIC", "動作ログ", SS_LEFT, 0, 14, 574, 120, 18, 0, font_bold, dpi);
+    create_child(hwnd, "STATIC", "動作ログ", SS_LEFT, 0, 14, 598, 120, 18, 0, font_bold, dpi);
     let edit_log = create_child(
         hwnd,
         "EDIT",
@@ -1034,9 +1135,9 @@ pub fn run_app() {
         ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL | WS_BORDER,
         WS_EX_CLIENTEDGE,
         14,
-        594,
+        616,
         512,
-        124,
+        118,
         0,
         font_normal,
         dpi,
@@ -1053,9 +1154,9 @@ pub fn run_app() {
         SS_LEFT,
         0,
         14,
-        724,
+        740,
         512,
-        30,
+        28,
         0,
         font_normal,
         dpi,
@@ -1079,6 +1180,12 @@ pub fn run_app() {
     set_checked(radio_play_cur, config.playback_mode == PlaybackMode::FromCurrent);
     set_checked(chk_auto_log, config.auto_open_log);
     set_checked(chk_auto_speed, config.auto_speed_up);
+    set_checked(chk_auto_reconnect, config.auto_reconnect_freeze);
+    set_text(edit_freeze_secs, &config.freeze_timeout_secs.to_string());
+    set_combo_sel(
+        combo_reconnect_play,
+        config.reconnect_playback_mode.to_reconnect_index(),
+    );
     set_checked(chk_wait_enter, config.wait_enter_while_typing);
     set_checked(chk_wait_pointer, config.wait_idle_while_pointing);
     set_checked(chk_prevent_sleep, config.prevent_sleep);
@@ -1122,6 +1229,9 @@ pub fn run_app() {
             radio_play_cur,
             chk_auto_log,
             chk_auto_speed,
+            chk_auto_reconnect,
+            edit_freeze_secs,
+            combo_reconnect_play,
             chk_wait_enter,
             chk_wait_pointer,
             chk_prevent_sleep,

@@ -59,9 +59,11 @@ pub const SS_LEFT: DWORD = 0x0000_0000;
 pub const CBS_DROPDOWNLIST: DWORD = 0x0003;
 pub const CBS_HASSTRINGS: DWORD = 0x0200;
 
+pub const ES_CENTER: DWORD = 0x0001;
 pub const ES_MULTILINE: DWORD = 0x0004;
 pub const ES_AUTOVSCROLL: DWORD = 0x0040;
 pub const ES_READONLY: DWORD = 0x0800;
+pub const ES_NUMBER: DWORD = 0x2000;
 
 pub const SW_HIDE: i32 = 0;
 pub const SW_SHOW: i32 = 5;
@@ -92,6 +94,7 @@ pub const CB_GETCURSEL: UINT = 0x0147;
 pub const CB_SETCURSEL: UINT = 0x014E;
 pub const CBN_SELCHANGE: u16 = 1;
 
+pub const EN_KILLFOCUS: u16 = 0x0200;
 pub const EN_CHANGE: u16 = 0x0300;
 
 pub const TCIF_TEXT: UINT = 0x0001;

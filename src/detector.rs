@@ -282,6 +282,26 @@ fn is_pure_black(r: u8, g: u8, b: u8) -> bool {
     r < 15 && g < 15 && b < 15
 }
 
+#[inline]
+fn is_game_settings_red(r: u8, g: u8, b: u8) -> bool {
+    r > 110 && g < 40 && b < 40
+}
+
+#[inline]
+fn is_game_settings_lime(r: u8, g: u8, b: u8) -> bool {
+    r > 120 && g > 150 && b < 65
+}
+
+#[inline]
+fn is_confirm_bang_pink(r: u8, g: u8, b: u8) -> bool {
+    r > 190 && g < 75 && b > 40 && b < 130
+}
+
+#[inline]
+fn is_dark_btn_inner(r: u8, g: u8, b: u8) -> bool {
+    r < 18 && g < 18 && b < 18
+}
+
 fn region_ratio<F>(frame: &Frame, rect: &ContentRect, x0: f64, y0: f64, x1: f64, y1: f64, pred: F) -> f64
 where
     F: Fn(u8, u8, u8) -> bool,
@@ -674,12 +694,178 @@ pub struct FriendRow {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct DuelBoardSnapshot {
+    pub board_rgb: Vec<[u8; 3]>,
+    pub lp_luma: Vec<u8>,
+    pub log_luma: Option<Vec<u8>>,
+}
+
+impl DuelBoardSnapshot {
+    fn sample_box_rgb(
+        frame: &Frame,
+        rect: &ContentRect,
+        x0: f64,
+        y0: f64,
+        x1: f64,
+        y1: f64,
+        sub: usize,
+    ) -> [u8; 3] {
+        let mut sr = 0u32;
+        let mut sg = 0u32;
+        let mut sb = 0u32;
+        let total = (sub * sub) as u32;
+        for sy in 0..sub {
+            let ny = y0 + (y1 - y0) * (sy as f64 + 0.5) / sub as f64;
+            for sx in 0..sub {
+                let nx = x0 + (x1 - x0) * (sx as f64 + 0.5) / sub as f64;
+                let (r, g, b) = rect.sample_rgb(frame, nx, ny);
+                sr += r as u32;
+                sg += g as u32;
+                sb += b as u32;
+            }
+        }
+        [
+            (sr / total) as u8,
+            (sg / total) as u8,
+            (sb / total) as u8,
+        ]
+    }
+
+    fn capture_rgb_grid(
+        frame: &Frame,
+        rect: &ContentRect,
+        x0: f64,
+        y0: f64,
+        x1: f64,
+        y1: f64,
+        cols: usize,
+        rows: usize,
+        sub: usize,
+    ) -> Vec<[u8; 3]> {
+        let mut out = Vec::with_capacity(cols * rows);
+        let cw = (x1 - x0) / cols as f64;
+        let ch = (y1 - y0) / rows as f64;
+        for gy in 0..rows {
+            let cy0 = y0 + ch * gy as f64;
+            let cy1 = cy0 + ch;
+            for gx in 0..cols {
+                let cx0 = x0 + cw * gx as f64;
+                let cx1 = cx0 + cw;
+                out.push(Self::sample_box_rgb(frame, rect, cx0, cy0, cx1, cy1, sub));
+            }
+        }
+        out
+    }
+
+    fn capture_luma_grid(
+        frame: &Frame,
+        rect: &ContentRect,
+        x0: f64,
+        y0: f64,
+        x1: f64,
+        y1: f64,
+        cols: usize,
+        rows: usize,
+        sub: usize,
+    ) -> Vec<u8> {
+        let mut out = Vec::with_capacity(cols * rows);
+        let cw = (x1 - x0) / cols as f64;
+        let ch = (y1 - y0) / rows as f64;
+        for gy in 0..rows {
+            let cy0 = y0 + ch * gy as f64;
+            let cy1 = cy0 + ch;
+            for gx in 0..cols {
+                let cx0 = x0 + cw * gx as f64;
+                let cx1 = cx0 + cw;
+                let rgb = Self::sample_box_rgb(frame, rect, cx0, cy0, cx1, cy1, sub);
+                out.push(((rgb[0] as u16 + rgb[1] as u16 + rgb[2] as u16) / 3) as u8);
+            }
+        }
+        out
+    }
+
+    pub fn capture(frame: &Frame, rect: &ContentRect, include_log: bool) -> Self {
+        // Excludes left/right mate zones and top-left spectator counter.
+        let board_rgb = Self::capture_rgb_grid(frame, rect, 0.20, 0.03, 0.80, 0.88, 16, 10, 4);
+        let mut lp_luma = Self::capture_luma_grid(frame, rect, 0.82, 0.05, 0.93, 0.10, 8, 4, 3);
+        let lp_bottom = Self::capture_luma_grid(frame, rect, 0.11, 0.93, 0.22, 0.98, 8, 4, 3);
+        lp_luma.extend_from_slice(&lp_bottom);
+        let log_luma = if include_log {
+            Some(Self::capture_luma_grid(
+                frame, rect, 0.825, 0.16, 0.980, 0.86, 6, 12, 3,
+            ))
+        } else {
+            None
+        };
+        Self {
+            board_rgb,
+            lp_luma,
+            log_luma,
+        }
+    }
+
+    pub fn has_significant_change(&self, other: &Self) -> bool {
+        if self.board_rgb.len() != other.board_rgb.len()
+            || self.lp_luma.len() != other.lp_luma.len()
+        {
+            return true;
+        }
+        let mut board_max_diff = 0.0f64;
+        let mut board_sum_diff = 0.0f64;
+        for (a, b) in self.board_rgb.iter().zip(other.board_rgb.iter()) {
+            let d = (a[0].abs_diff(b[0]) as f64
+                + a[1].abs_diff(b[1]) as f64
+                + a[2].abs_diff(b[2]) as f64)
+                / 3.0;
+            if d > board_max_diff {
+                board_max_diff = d;
+            }
+            board_sum_diff += d;
+        }
+        let board_mean_diff = if self.board_rgb.is_empty() {
+            0.0
+        } else {
+            board_sum_diff / self.board_rgb.len() as f64
+        };
+
+        let mut lp_max_diff = 0.0f64;
+        for (a, b) in self.lp_luma.iter().zip(other.lp_luma.iter()) {
+            let d = a.abs_diff(*b) as f64;
+            if d > lp_max_diff {
+                lp_max_diff = d;
+            }
+        }
+
+        let mut log_max_diff = 0.0f64;
+        if let (Some(la), Some(lb)) = (&self.log_luma, &other.log_luma) {
+            if la.len() == lb.len() {
+                for (a, b) in la.iter().zip(lb.iter()) {
+                    let d = a.abs_diff(*b) as f64;
+                    if d > log_max_diff {
+                        log_max_diff = d;
+                    }
+                }
+            } else {
+                log_max_diff = 255.0;
+            }
+        }
+
+        board_max_diff >= 18.0
+            || board_mean_diff >= 4.5
+            || lp_max_diff >= 18.0
+            || log_max_diff >= 14.0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum ScreenState {
     SpectateDialog,
     FriendModal {
         can_spectate: bool,
     },
     NoticeOkDialog,
+    GameSettings,
+    EndSpectateConfirm,
     Finished,
     InDuel {
         log_state: LogButtonState,
@@ -711,6 +897,8 @@ impl ScreenState {
                 }
             }
             ScreenState::NoticeOkDialog => "通知ダイアログ（OK）",
+            ScreenState::GameSettings => "ゲーム設定画面",
+            ScreenState::EndSpectateConfirm => "観戦終了確認ダイアログ",
             ScreenState::Finished => "デュエル終了画面",
             ScreenState::InDuel {
                 log_state,
@@ -741,6 +929,8 @@ impl ScreenState {
             ScreenState::FriendList { .. } => 6,
             ScreenState::Home { .. } => 7,
             ScreenState::NoticeOkDialog => 8,
+            ScreenState::GameSettings => 9,
+            ScreenState::EndSpectateConfirm => 10,
             ScreenState::Unknown => 0,
         }
     }
@@ -782,6 +972,18 @@ impl ScreenState {
 
     pub fn notice_ok_click() -> (f64, f64) {
         (0.500, 0.543)
+    }
+
+    pub fn duel_settings_gear_click() -> (f64, f64) {
+        (0.031, 0.056)
+    }
+
+    pub fn game_settings_end_spectate_click() -> (f64, f64) {
+        (0.146, 0.896)
+    }
+
+    pub fn end_spectate_confirm_yes_click() -> (f64, f64) {
+        (0.595, 0.600)
     }
 }
 
@@ -876,6 +1078,21 @@ pub fn detect_screen(frame: &Frame) -> DetectionResult {
         }
     }
 
+    // 2c. EndSpectateConfirm ("! 観戦終了 / 観戦を終了しますか？" modal)
+    // Strictly separated from leave-table 2-button dialog by pink `!` icon, blue divider, and lower dark buttons.
+    if side_l_luma < 48.0 && side_r_luma < 48.0 {
+        let ec_bng = region_ratio(frame, &rect, 0.450, 0.365, 0.488, 0.415, is_confirm_bang_pink);
+        let ec_bl = region_ratio(frame, &rect, 0.280, 0.445, 0.720, 0.462, is_blue_line);
+        let ec_lbt = region_ratio(frame, &rect, 0.330, 0.580, 0.480, 0.625, is_dark_btn_inner);
+        let ec_rbt = region_ratio(frame, &rect, 0.520, 0.580, 0.670, 0.625, is_dark_btn_inner);
+        if ec_bng >= 0.12 && ec_bl >= 0.08 && ec_lbt >= 0.70 && ec_rbt >= 0.70 {
+            return DetectionResult {
+                rect,
+                state: ScreenState::EndSpectateConfirm,
+            };
+        }
+    }
+
     // 3. Finished ("FINISHED" + OK button)
     let gear_cyan = region_ratio(frame, &rect, 0.012, 0.025, 0.052, 0.090, is_cyan);
     let ok_dark = region_ratio(frame, &rect, 0.375, 0.873, 0.625, 0.922, is_very_dark);
@@ -946,6 +1163,17 @@ pub fn detect_screen(frame: &Frame) -> DetectionResult {
                 ncc_open,
                 speed_active,
             },
+        };
+    }
+
+    // 3b. GameSettings ("ゲーム設定" overlay with bottom-left red "観戦終了" button)
+    let gs_red = region_ratio(frame, &rect, 0.070, 0.880, 0.220, 0.935, is_game_settings_red);
+    let gs_lim1 = region_ratio(frame, &rect, 0.070, 0.130, 0.220, 0.185, is_game_settings_lime);
+    let gs_lim2 = region_ratio(frame, &rect, 0.070, 0.205, 0.220, 0.265, is_game_settings_lime);
+    if gs_red >= 0.25 && (gs_lim1 >= 0.35 || gs_lim2 >= 0.35) {
+        return DetectionResult {
+            rect,
+            state: ScreenState::GameSettings,
         };
     }
 
@@ -1405,6 +1633,28 @@ mod tests {
                 r.state,
                 r.rect
             );
+
+            // game_settings ("ゲーム設定" overlay)
+            let f = load_ppm_as_frame(&dir.join(format!("game_settings_{}.ppm", v)));
+            let r = detect_screen(&f);
+            assert!(
+                matches!(r.state, ScreenState::GameSettings),
+                "game_settings {} got {:?} (rect={:?})",
+                v,
+                r.state,
+                r.rect
+            );
+
+            // end_confirm ("観戦終了 / 観戦を終了しますか？" modal)
+            let f = load_ppm_as_frame(&dir.join(format!("end_confirm_{}.ppm", v)));
+            let r = detect_screen(&f);
+            assert!(
+                matches!(r.state, ScreenState::EndSpectateConfirm),
+                "end_confirm {} got {:?} (rect={:?})",
+                v,
+                r.state,
+                r.rect
+            );
         }
 
         // Live 1920x1080 room (real Master Duel capture)
@@ -1504,6 +1754,98 @@ mod tests {
                         j + 1
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn duel_board_snapshot_change_detection() {
+        let w = 320usize;
+        let h = 180usize;
+        let make_frame = |fill: (u8, u8, u8)| -> Frame {
+            let mut bgra = Vec::with_capacity(w * h * 4);
+            for _ in 0..(w * h) {
+                bgra.push(fill.2);
+                bgra.push(fill.1);
+                bgra.push(fill.0);
+                bgra.push(255);
+            }
+            Frame {
+                width: w,
+                height: h,
+                bgra,
+            }
+        };
+        let rect = ContentRect {
+            x: 0.0,
+            y: 0.0,
+            w: w as f64,
+            h: h as f64,
+        };
+        let set_box = |f: &mut Frame, x0: f64, y0: f64, x1: f64, y1: f64, rgb: (u8, u8, u8)| {
+            let px0 = (x0 * w as f64) as usize;
+            let px1 = ((x1 * w as f64) as usize).min(w);
+            let py0 = (y0 * h as f64) as usize;
+            let py1 = ((y1 * h as f64) as usize).min(h);
+            for py in py0..py1 {
+                for px in px0..px1 {
+                    let idx = (py * w + px) * 4;
+                    f.bgra[idx] = rgb.2;
+                    f.bgra[idx + 1] = rgb.1;
+                    f.bgra[idx + 2] = rgb.0;
+                }
+            }
+        };
+
+        let base = make_frame((60, 80, 100));
+        let snap_base = DuelBoardSnapshot::capture(&base, &rect, true);
+
+        // Identical frame
+        assert!(!snap_base.has_significant_change(&snap_base));
+
+        // Small +-3 jitter
+        let jitter = make_frame((63, 77, 102));
+        let snap_jitter = DuelBoardSnapshot::capture(&jitter, &rect, true);
+        assert!(!snap_base.has_significant_change(&snap_jitter));
+
+        // Spectator counter & left mate area changes are ignored
+        let mut edge = base.clone();
+        set_box(&mut edge, 0.01, 0.01, 0.14, 0.10, (255, 255, 255));
+        set_box(&mut edge, 0.01, 0.35, 0.14, 0.65, (255, 0, 0));
+        let snap_edge = DuelBoardSnapshot::capture(&edge, &rect, true);
+        assert!(!snap_base.has_significant_change(&snap_edge));
+
+        // Board cell change triggers
+        let mut card = base.clone();
+        set_box(&mut card, 0.45, 0.40, 0.52, 0.55, (240, 220, 120));
+        let snap_card = DuelBoardSnapshot::capture(&card, &rect, true);
+        assert!(snap_base.has_significant_change(&snap_card));
+
+        // LP zone change triggers
+        let mut lp = base.clone();
+        set_box(&mut lp, 0.84, 0.06, 0.90, 0.09, (255, 255, 255));
+        let snap_lp = DuelBoardSnapshot::capture(&lp, &rect, true);
+        assert!(snap_base.has_significant_change(&snap_lp));
+
+        // Log panel change triggers when include_log == true
+        let mut log_f = base.clone();
+        set_box(&mut log_f, 0.84, 0.30, 0.96, 0.45, (210, 210, 210));
+        let snap_log = DuelBoardSnapshot::capture(&log_f, &rect, true);
+        assert!(snap_base.has_significant_change(&snap_log));
+
+        // Also check real duel_nolog vs duel_log if local PPMs exist
+        if let Ok(dir_str) = std::env::var("MD_TEST_PPM_DIR") {
+            let dir = Path::new(&dir_str);
+            let p1 = dir.join("duel_nolog_1920x1080.ppm");
+            let p2 = dir.join("duel_log_1920x1080.ppm");
+            if p1.exists() && p2.exists() {
+                let f1 = load_ppm_as_frame(&p1);
+                let f2 = load_ppm_as_frame(&p2);
+                let r1 = detect_screen(&f1).rect;
+                let r2 = detect_screen(&f2).rect;
+                let s1 = DuelBoardSnapshot::capture(&f1, &r1, false);
+                let s2 = DuelBoardSnapshot::capture(&f2, &r2, false);
+                assert!(s1.has_significant_change(&s2));
             }
         }
     }
