@@ -1,0 +1,8 @@
+[target.x86_64-pc-windows-gnu]
+rustflags = [
+    "-C", "target-feature=+crt-static",
+    "-C", "link-arg=-static-libgcc",
+    "-C", "link-arg=-Wl,-Bstatic",
+    "-C", "link-arg=-lpthread",
+    "-C", "link-arg=-Wl,-Bdynamic",
+]

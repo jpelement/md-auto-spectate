@@ -1,0 +1,7 @@
+/target/
+*.exe
+*.zip
+dist/config.json
+config.json
+MD観戦ツール/
+*.bak
