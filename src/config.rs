@@ -144,6 +144,10 @@ pub struct AppConfig {
     pub friend_select_mode: FriendSelectMode,
     pub target_friend_name: String,
     pub avoid_consecutive_friend: bool,
+    pub friend_refresh_secs: u64,
+    pub friend_backoff_enabled: bool,
+    pub friend_backoff_after_count: u32,
+    pub friend_backoff_mins: u64,
     pub playback_mode: PlaybackMode,
     pub auto_open_log: bool,
     pub auto_speed_up: bool,
@@ -166,6 +170,10 @@ impl Default for AppConfig {
             friend_select_mode: FriendSelectMode::Random,
             target_friend_name: String::new(),
             avoid_consecutive_friend: true,
+            friend_refresh_secs: 20,
+            friend_backoff_enabled: true,
+            friend_backoff_after_count: 5,
+            friend_backoff_mins: 10,
             playback_mode: PlaybackMode::FromStart,
             auto_open_log: true,
             auto_speed_up: false,
@@ -184,6 +192,9 @@ impl Default for AppConfig {
 impl AppConfig {
     pub fn sanitized(mut self) -> Self {
         self.target_table = self.target_table.clamp(1, 4);
+        self.friend_refresh_secs = self.friend_refresh_secs.clamp(5, 300);
+        self.friend_backoff_after_count = self.friend_backoff_after_count.clamp(1, 50);
+        self.friend_backoff_mins = self.friend_backoff_mins.clamp(10, 60);
         self.freeze_timeout_secs = self.freeze_timeout_secs.clamp(15, 300);
         self.poll_interval_ms = self.poll_interval_ms.clamp(150, 5000);
         self
@@ -192,13 +203,17 @@ impl AppConfig {
     pub fn to_json(&self) -> String {
         let c = self.clone().sanitized();
         format!(
-            "{{\n  \"app_mode\": \"{}\",\n  \"table_mode\": \"{}\",\n  \"target_table\": {},\n  \"friend_select_mode\": \"{}\",\n  \"target_friend_name\": \"{}\",\n  \"avoid_consecutive_friend\": {},\n  \"playback_mode\": \"{}\",\n  \"auto_open_log\": {},\n  \"auto_speed_up\": {},\n  \"auto_reconnect_freeze\": {},\n  \"freeze_timeout_secs\": {},\n  \"reconnect_playback_mode\": \"{}\",\n  \"wait_enter_while_typing\": {},\n  \"wait_idle_while_pointing\": {},\n  \"click_mode\": \"{}\",\n  \"prevent_sleep\": {},\n  \"poll_interval_ms\": {}\n}}\n",
+            "{{\n  \"app_mode\": \"{}\",\n  \"table_mode\": \"{}\",\n  \"target_table\": {},\n  \"friend_select_mode\": \"{}\",\n  \"target_friend_name\": \"{}\",\n  \"avoid_consecutive_friend\": {},\n  \"friend_refresh_secs\": {},\n  \"friend_backoff_enabled\": {},\n  \"friend_backoff_after_count\": {},\n  \"friend_backoff_mins\": {},\n  \"playback_mode\": \"{}\",\n  \"auto_open_log\": {},\n  \"auto_speed_up\": {},\n  \"auto_reconnect_freeze\": {},\n  \"freeze_timeout_secs\": {},\n  \"reconnect_playback_mode\": \"{}\",\n  \"wait_enter_while_typing\": {},\n  \"wait_idle_while_pointing\": {},\n  \"click_mode\": \"{}\",\n  \"prevent_sleep\": {},\n  \"poll_interval_ms\": {}\n}}\n",
             c.app_mode.as_str(),
             c.table_mode.as_str(),
             c.target_table,
             c.friend_select_mode.as_str(),
             escape_json_string(&c.target_friend_name),
             c.avoid_consecutive_friend,
+            c.friend_refresh_secs,
+            c.friend_backoff_enabled,
+            c.friend_backoff_after_count,
+            c.friend_backoff_mins,
             c.playback_mode.as_str(),
             c.auto_open_log,
             c.auto_speed_up,
@@ -232,6 +247,18 @@ impl AppConfig {
         }
         if let Some(v) = extract_json_bool(text, "avoid_consecutive_friend") {
             cfg.avoid_consecutive_friend = v;
+        }
+        if let Some(v) = extract_json_u64(text, "friend_refresh_secs") {
+            cfg.friend_refresh_secs = v.clamp(5, 300);
+        }
+        if let Some(v) = extract_json_bool(text, "friend_backoff_enabled") {
+            cfg.friend_backoff_enabled = v;
+        }
+        if let Some(v) = extract_json_u64(text, "friend_backoff_after_count") {
+            cfg.friend_backoff_after_count = v.clamp(1, 50) as u32;
+        }
+        if let Some(v) = extract_json_u64(text, "friend_backoff_mins") {
+            cfg.friend_backoff_mins = v.clamp(10, 60);
         }
         if let Some(v) = extract_json_string(text, "playback_mode") {
             cfg.playback_mode = PlaybackMode::from_str(&v);
@@ -364,6 +391,10 @@ mod tests {
             friend_select_mode: FriendSelectMode::ByName,
             target_friend_name: "デュエリストA, \"テストB\"".to_string(),
             avoid_consecutive_friend: false,
+            friend_refresh_secs: 35,
+            friend_backoff_enabled: false,
+            friend_backoff_after_count: 8,
+            friend_backoff_mins: 45,
             playback_mode: PlaybackMode::FromCurrent,
             auto_open_log: false,
             auto_speed_up: true,
@@ -396,6 +427,24 @@ mod tests {
         assert!(fixed.wait_enter_while_typing);
         assert!(fixed.wait_idle_while_pointing);
         assert!(fixed.avoid_consecutive_friend);
+        assert_eq!(fixed.friend_refresh_secs, 20);
+        assert!(fixed.friend_backoff_enabled);
+        assert_eq!(fixed.friend_backoff_after_count, 5);
+        assert_eq!(fixed.friend_backoff_mins, 10);
+
+        let f_clamped_lo = AppConfig::from_json(
+            "{ \"friend_refresh_secs\": 1, \"friend_backoff_after_count\": 0, \"friend_backoff_mins\": 3 }",
+        );
+        assert_eq!(f_clamped_lo.friend_refresh_secs, 5);
+        assert_eq!(f_clamped_lo.friend_backoff_after_count, 1);
+        assert_eq!(f_clamped_lo.friend_backoff_mins, 10);
+
+        let f_clamped_hi = AppConfig::from_json(
+            "{ \"friend_refresh_secs\": 999, \"friend_backoff_after_count\": 200, \"friend_backoff_mins\": 120 }",
+        );
+        assert_eq!(f_clamped_hi.friend_refresh_secs, 300);
+        assert_eq!(f_clamped_hi.friend_backoff_after_count, 50);
+        assert_eq!(f_clamped_hi.friend_backoff_mins, 60);
 
         let too_low = AppConfig::from_json("{ \"freeze_timeout_secs\": 5 }");
         assert_eq!(too_low.freeze_timeout_secs, 15);

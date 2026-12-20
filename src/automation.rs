@@ -81,6 +81,10 @@ pub enum PlannedAction {
         nx: f64,
         ny: f64,
     },
+    ClickServerErrorRetry {
+        nx: f64,
+        ny: f64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,6 +107,8 @@ pub struct StateMachine {
     last_auto_speed_setting: bool,
     pub last_friend_row_clicked: Option<u8>,
     pub friend_list_wait_since: Option<Instant>,
+    pub consecutive_empty_friend_refreshes: u32,
+    pub friend_backoff_logged: bool,
     pub reconnect_phase: ReconnectPhase,
     pub last_room_table: Option<u8>,
     pub spectate_count: u64,
@@ -121,6 +127,8 @@ impl Default for StateMachine {
             last_auto_speed_setting: false,
             last_friend_row_clicked: None,
             friend_list_wait_since: None,
+            consecutive_empty_friend_refreshes: 0,
+            friend_backoff_logged: false,
             reconnect_phase: ReconnectPhase::None,
             last_room_table: None,
             spectate_count: 0,
@@ -155,6 +163,16 @@ impl StateMachine {
             ReconnectPhase::Rejoining { since }
                 if now.duration_since(since) < Duration::from_secs(35)
         )
+    }
+
+    pub fn current_friend_refresh_wait(&self, cfg: &AppConfig) -> (Duration, bool) {
+        if cfg.friend_backoff_enabled
+            && self.consecutive_empty_friend_refreshes >= cfg.friend_backoff_after_count
+        {
+            (Duration::from_secs(cfg.friend_backoff_mins * 60), true)
+        } else {
+            (Duration::from_secs(cfg.friend_refresh_secs), false)
+        }
     }
 
     pub fn step_with_friend_pick(
@@ -300,6 +318,10 @@ impl StateMachine {
                 let (nx, ny) = ScreenState::notice_ok_click();
                 return PlannedAction::ClickNoticeOk { nx, ny };
             }
+            ScreenState::ServerErrorRetry => {
+                let (nx, ny) = ScreenState::server_error_retry_click();
+                return PlannedAction::ClickServerErrorRetry { nx, ny };
+            }
             ScreenState::Finished => {
                 let (nx, ny) = ScreenState::finished_ok_click();
                 return PlannedAction::ClickFinishedOk { nx, ny };
@@ -349,6 +371,8 @@ impl StateMachine {
                 ScreenState::FriendList { .. } => {
                     if let Some((idx, label, nx, ny)) = picked_friend {
                         self.friend_list_wait_since = None;
+                        self.consecutive_empty_friend_refreshes = 0;
+                        self.friend_backoff_logged = false;
                         PlannedAction::ClickFriendRow {
                             row_index: idx,
                             label,
@@ -356,8 +380,9 @@ impl StateMachine {
                             ny,
                         }
                     } else {
+                        let (wait_dur, _) = self.current_friend_refresh_wait(cfg);
                         let start = *self.friend_list_wait_since.get_or_insert(now);
-                        if now.duration_since(start) >= Duration::from_secs(20) {
+                        if now.duration_since(start) >= wait_dur {
                             self.friend_list_wait_since = None;
                             let (nx, ny) = ScreenState::friend_list_close_click();
                             PlannedAction::ClickFriendListClose { nx, ny }
@@ -396,14 +421,20 @@ impl StateMachine {
             }
             PlannedAction::ClickFriendListClose { .. } => {
                 self.last_friend_row_clicked = None;
+                self.consecutive_empty_friend_refreshes =
+                    self.consecutive_empty_friend_refreshes.saturating_add(1);
                 self.set_cooldown(now, 1200);
             }
             PlannedAction::ClickFriendRow { row_index, .. } => {
                 self.last_friend_row_clicked = Some(*row_index);
+                self.consecutive_empty_friend_refreshes = 0;
+                self.friend_backoff_logged = false;
                 self.set_cooldown(now, 1200);
             }
             PlannedAction::ClickFriendModalSpectate { .. } => {
                 self.last_friend_row_clicked = None;
+                self.consecutive_empty_friend_refreshes = 0;
+                self.friend_backoff_logged = false;
                 self.set_cooldown(now, 1200);
             }
             PlannedAction::ClickFriendModalCancel { .. } => {
@@ -411,6 +442,8 @@ impl StateMachine {
             }
             PlannedAction::ClickSpectateDialog { .. } => {
                 self.reconnect_phase = ReconnectPhase::None;
+                self.consecutive_empty_friend_refreshes = 0;
+                self.friend_backoff_logged = false;
                 self.log_opened_this_duel = false;
                 self.log_retry_count = 0;
                 self.speed_clicked_this_duel = false;
@@ -427,6 +460,9 @@ impl StateMachine {
             }
             PlannedAction::ClickNoticeOk { .. } => {
                 self.set_cooldown(now, 1000);
+            }
+            PlannedAction::ClickServerErrorRetry { .. } => {
+                self.set_cooldown(now, 3000);
             }
             PlannedAction::ClickDuelGear { .. } => {
                 if let ReconnectPhase::OpeningSettings { retries } = self.reconnect_phase {
@@ -451,6 +487,8 @@ impl StateMachine {
             PlannedAction::ClickFinishedOk { .. } => {
                 self.spectate_count = self.spectate_count.saturating_add(1);
                 self.reconnect_phase = ReconnectPhase::None;
+                self.consecutive_empty_friend_refreshes = 0;
+                self.friend_backoff_logged = false;
                 self.log_opened_this_duel = false;
                 self.log_retry_count = 0;
                 self.speed_clicked_this_duel = false;
@@ -815,7 +853,17 @@ fn worker_loop(shared: Arc<Mutex<SharedState>>, running: Arc<AtomicBool>) {
             }
             ScreenState::FriendList { rows } => {
                 let cnt = rows.iter().filter(|r| r.in_duel).count();
-                format!("フレンド一覧（表示{}人 / 対戦中{}人）", rows.len(), cnt)
+                let (_, is_extended) = sm.current_friend_refresh_wait(&cfg);
+                if cfg.app_mode == AppMode::Friend && is_extended {
+                    format!(
+                        "フレンド一覧（表示{}人 / 対戦中{}人・延長待機{}分）",
+                        rows.len(),
+                        cnt,
+                        cfg.friend_backoff_mins
+                    )
+                } else {
+                    format!("フレンド一覧（表示{}人 / 対戦中{}人）", rows.len(), cnt)
+                }
             }
             other => other.short_label().to_string(),
         };
@@ -902,7 +950,8 @@ fn worker_loop(shared: Arc<Mutex<SharedState>>, running: Arc<AtomicBool>) {
                 | ScreenState::SpectateDialog
                 | ScreenState::Finished
                 | ScreenState::GameSettings
-                | ScreenState::EndSpectateConfirm => {
+                | ScreenState::EndSpectateConfirm
+                | ScreenState::ServerErrorRetry => {
                     unknown_since = None;
                     duel_baseline = None;
                     last_duel_progress_at = None;
@@ -953,6 +1002,24 @@ fn worker_loop(shared: Arc<Mutex<SharedState>>, running: Arc<AtomicBool>) {
             .map(|(_, _, _, _, sig, nm)| (sig.clone(), nm.clone()));
         let picked_friend = picked_full.map(|(i, l, x, y, _, _)| (i, l, x, y));
 
+        if cfg.app_mode == AppMode::Friend
+            && matches!(det.state, ScreenState::FriendList { .. })
+            && picked_friend.is_none()
+        {
+            let (_, is_extended) = sm.current_friend_refresh_wait(&cfg);
+            if is_extended && !sm.friend_backoff_logged {
+                sm.friend_backoff_logged = true;
+                if let Ok(mut s) = shared.lock() {
+                    s.push_log(format!(
+                        "対戦中のフレンドが見つからない状態が{}回続いたため、再読み込み間隔を{}分に延長して待機します。",
+                        sm.consecutive_empty_friend_refreshes, cfg.friend_backoff_mins
+                    ));
+                }
+            } else if !is_extended {
+                sm.friend_backoff_logged = false;
+            }
+        }
+
         let action = sm.step_with_friend_pick(&det.state, &cfg, now, picked_friend);
 
         if action != PlannedAction::None {
@@ -998,6 +1065,9 @@ fn worker_loop(shared: Arc<Mutex<SharedState>>, running: Arc<AtomicBool>) {
                 }
                 PlannedAction::ClickEndSpectateYes { nx, ny } => {
                     ("観戦終了確認の「はい」".to_string(), *nx, *ny)
+                }
+                PlannedAction::ClickServerErrorRetry { nx, ny } => {
+                    ("サーバーエラーの「リトライ」".to_string(), *nx, *ny)
                 }
                 PlannedAction::None => unreachable!(),
             };
@@ -1204,6 +1274,9 @@ fn is_action_still_valid(action: &PlannedAction, state: &ScreenState) -> bool {
         PlannedAction::ClickEndSpectateYes { .. } => {
             matches!(state, ScreenState::EndSpectateConfirm)
         }
+        PlannedAction::ClickServerErrorRetry { .. } => {
+            matches!(state, ScreenState::ServerErrorRetry)
+        }
         PlannedAction::None => false,
     }
 }
@@ -1245,6 +1318,9 @@ fn did_action_succeed(action: &PlannedAction, after: &ScreenState) -> bool {
         }
         PlannedAction::ClickEndSpectateYes { .. } => {
             !matches!(after, ScreenState::EndSpectateConfirm)
+        }
+        PlannedAction::ClickServerErrorRetry { .. } => {
+            !matches!(after, ScreenState::ServerErrorRetry)
         }
         PlannedAction::None => true,
     }
@@ -1862,5 +1938,107 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn server_error_retry_clicked_in_both_modes() {
+        let t0 = Instant::now();
+        for mode in [AppMode::Room, AppMode::Friend] {
+            let mut sm = StateMachine::default();
+            let mut cfg = AppConfig::default();
+            cfg.app_mode = mode;
+
+            assert_eq!(
+                sm.step(&ScreenState::ServerErrorRetry, &cfg, t0),
+                PlannedAction::None
+            );
+            let act = sm.step(&ScreenState::ServerErrorRetry, &cfg, t0);
+            assert!(matches!(act, PlannedAction::ClickServerErrorRetry { .. }));
+            sm.on_action_executed(&act, t0);
+
+            // 3s cooldown active
+            assert_eq!(
+                sm.step(&ScreenState::ServerErrorRetry, &cfg, t0 + Duration::from_secs(2)),
+                PlannedAction::None
+            );
+            assert!(matches!(
+                sm.step(&ScreenState::ServerErrorRetry, &cfg, t0 + Duration::from_secs(3)),
+                PlannedAction::ClickServerErrorRetry { .. }
+            ));
+
+            // EndSpectateConfirm must STILL be ignored when not reconnecting
+            let mut sm2 = StateMachine::default();
+            assert_eq!(
+                sm2.step(&ScreenState::EndSpectateConfirm, &cfg, t0),
+                PlannedAction::None
+            );
+            assert_eq!(
+                sm2.step(&ScreenState::EndSpectateConfirm, &cfg, t0),
+                PlannedAction::None
+            );
+        }
+    }
+
+    #[test]
+    fn friend_refresh_interval_and_backoff_lifecycle() {
+        let mut sm = StateMachine::default();
+        let mut cfg = AppConfig::default();
+        cfg.app_mode = AppMode::Friend;
+        cfg.friend_refresh_secs = 15;
+        cfg.friend_backoff_enabled = true;
+        cfg.friend_backoff_after_count = 2;
+        cfg.friend_backoff_mins = 12;
+
+        let flist = ScreenState::FriendList { rows: Vec::new() };
+        let mut t = Instant::now();
+
+        // Stabilize on FriendList
+        assert_eq!(sm.step_with_friend_pick(&flist, &cfg, t, None), PlannedAction::None);
+        assert_eq!(sm.step_with_friend_pick(&flist, &cfg, t, None), PlannedAction::None);
+        assert_eq!(sm.current_friend_refresh_wait(&cfg), (Duration::from_secs(15), false));
+
+        // 1st empty refresh after 15s
+        t += Duration::from_secs(14);
+        assert_eq!(sm.step_with_friend_pick(&flist, &cfg, t, None), PlannedAction::None);
+        t += Duration::from_secs(1);
+        let c1 = sm.step_with_friend_pick(&flist, &cfg, t, None);
+        assert!(matches!(c1, PlannedAction::ClickFriendListClose { .. }));
+        sm.on_action_executed(&c1, t);
+        assert_eq!(sm.consecutive_empty_friend_refreshes, 1);
+
+        // 2nd empty refresh after another 15s
+        t += Duration::from_secs(2);
+        assert_eq!(sm.step_with_friend_pick(&flist, &cfg, t, None), PlannedAction::None);
+        t += Duration::from_secs(15);
+        let c2 = sm.step_with_friend_pick(&flist, &cfg, t, None);
+        assert!(matches!(c2, PlannedAction::ClickFriendListClose { .. }));
+        sm.on_action_executed(&c2, t);
+        assert_eq!(sm.consecutive_empty_friend_refreshes, 2);
+
+        // Now backoff is active: 12 minutes!
+        assert_eq!(sm.current_friend_refresh_wait(&cfg), (Duration::from_secs(12 * 60), true));
+        t += Duration::from_secs(2);
+        assert_eq!(sm.step_with_friend_pick(&flist, &cfg, t, None), PlannedAction::None);
+        t += Duration::from_secs(12 * 60 - 1);
+        assert_eq!(sm.step_with_friend_pick(&flist, &cfg, t, None), PlannedAction::None);
+
+        // Disabling backoff immediately restores normal 15s interval
+        cfg.friend_backoff_enabled = false;
+        assert_eq!(sm.current_friend_refresh_wait(&cfg), (Duration::from_secs(15), false));
+        cfg.friend_backoff_enabled = true;
+
+        // Trigger extended refresh at full 12 min
+        t += Duration::from_secs(1);
+        assert!(matches!(
+            sm.step_with_friend_pick(&flist, &cfg, t, None),
+            PlannedAction::ClickFriendListClose { .. }
+        ));
+
+        // Picking a friend immediately resets backoff counter back to 0
+        let pick = Some((1u8, "プレイヤーA".to_string(), 0.74, 0.25));
+        let ar = sm.step_with_friend_pick(&flist, &cfg, t, pick);
+        assert!(matches!(ar, PlannedAction::ClickFriendRow { .. }));
+        assert_eq!(sm.consecutive_empty_friend_refreshes, 0);
+        assert_eq!(sm.current_friend_refresh_wait(&cfg), (Duration::from_secs(15), false));
     }
 }

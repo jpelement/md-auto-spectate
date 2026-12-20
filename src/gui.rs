@@ -19,6 +19,10 @@ const ID_EDIT_FRIEND_NAME: usize = 122;
 const ID_BTN_SCAN_FRIENDS: usize = 123;
 const ID_COMBO_SCANNED_FRIENDS: usize = 124;
 const ID_CHK_AVOID_CONSECUTIVE: usize = 125;
+const ID_EDIT_FRIEND_REFRESH: usize = 126;
+const ID_CHK_FRIEND_BACKOFF: usize = 127;
+const ID_EDIT_FRIEND_BACKOFF_CNT: usize = 128;
+const ID_EDIT_FRIEND_BACKOFF_MINS: usize = 129;
 
 const ID_RADIO_PLAY_START: usize = 104;
 const ID_RADIO_PLAY_CUR: usize = 105;
@@ -63,6 +67,10 @@ struct AppUi {
     btn_scan_friends: HWND,
     combo_scanned_friends: HWND,
     chk_avoid_consecutive: HWND,
+    edit_friend_refresh: HWND,
+    chk_friend_backoff: HWND,
+    edit_friend_backoff_cnt: HWND,
+    edit_friend_backoff_mins: HWND,
     scanned_friends: Vec<String>,
 
     // Shared controls
@@ -259,6 +267,9 @@ impl AppUi {
                 },
             );
             EnableWindow(self.btn_scan_friends, TRUE);
+            let backoff_on = if cfg.friend_backoff_enabled { TRUE } else { FALSE };
+            EnableWindow(self.edit_friend_backoff_cnt, backoff_on);
+            EnableWindow(self.edit_friend_backoff_mins, backoff_on);
             let reconnect_on = if cfg.auto_reconnect_freeze { TRUE } else { FALSE };
             EnableWindow(self.edit_freeze_secs, reconnect_on);
             EnableWindow(self.combo_reconnect_play, reconnect_on);
@@ -280,6 +291,35 @@ impl AppUi {
         };
         let target_friend_name = get_text(self.edit_friend_name).trim().to_string();
         let avoid_consecutive_friend = is_checked(self.chk_avoid_consecutive);
+        let (prev_refresh, prev_bo_cnt, prev_bo_mins, prev_freeze_secs, poll_interval_ms) = self
+            .controller
+            .shared
+            .lock()
+            .map(|s| {
+                (
+                    s.config.friend_refresh_secs,
+                    s.config.friend_backoff_after_count,
+                    s.config.friend_backoff_mins,
+                    s.config.freeze_timeout_secs,
+                    s.config.poll_interval_ms,
+                )
+            })
+            .unwrap_or((20, 5, 10, 50, 350));
+        let friend_refresh_secs = match get_text(self.edit_friend_refresh).trim().parse::<u64>() {
+            Ok(v) if v >= 5 => v.clamp(5, 300),
+            _ => prev_refresh,
+        };
+        let friend_backoff_enabled = is_checked(self.chk_friend_backoff);
+        let friend_backoff_after_count =
+            match get_text(self.edit_friend_backoff_cnt).trim().parse::<u32>() {
+                Ok(v) if v >= 1 => v.clamp(1, 50),
+                _ => prev_bo_cnt,
+            };
+        let friend_backoff_mins = match get_text(self.edit_friend_backoff_mins).trim().parse::<u64>()
+        {
+            Ok(v) if v >= 10 => v.clamp(10, 60),
+            _ => prev_bo_mins,
+        };
         let playback_mode = if is_checked(self.radio_play_cur) {
             PlaybackMode::FromCurrent
         } else {
@@ -288,12 +328,6 @@ impl AppUi {
         let auto_open_log = is_checked(self.chk_auto_log);
         let auto_speed_up = is_checked(self.chk_auto_speed);
         let auto_reconnect_freeze = is_checked(self.chk_auto_reconnect);
-        let prev_freeze_secs = self
-            .controller
-            .shared
-            .lock()
-            .map(|s| s.config.freeze_timeout_secs)
-            .unwrap_or(50);
         let freeze_raw = get_text(self.edit_freeze_secs).trim().to_string();
         let freeze_timeout_secs = match freeze_raw.parse::<u64>() {
             Ok(v) if v >= 15 => v.clamp(15, 300),
@@ -305,12 +339,6 @@ impl AppUi {
         let wait_idle_while_pointing = is_checked(self.chk_wait_pointer);
         let prevent_sleep = is_checked(self.chk_prevent_sleep);
         let click_mode = ClickMode::from_index(get_combo_sel(self.combo_click_mode));
-        let poll_interval_ms = self
-            .controller
-            .shared
-            .lock()
-            .map(|s| s.config.poll_interval_ms)
-            .unwrap_or(350);
 
         AppConfig {
             app_mode,
@@ -319,6 +347,10 @@ impl AppUi {
             friend_select_mode,
             target_friend_name,
             avoid_consecutive_friend,
+            friend_refresh_secs,
+            friend_backoff_enabled,
+            friend_backoff_after_count,
+            friend_backoff_mins,
             playback_mode,
             auto_open_log,
             auto_speed_up,
@@ -334,18 +366,26 @@ impl AppUi {
         .sanitized()
     }
 
-    fn normalize_freeze_secs_control(&mut self) {
-        let raw = get_text(self.edit_freeze_secs).trim().to_string();
-        let normalized = match raw.parse::<u64>() {
-            Ok(v) => v.clamp(15, 300),
-            Err(_) => 50,
-        };
-        let normalized_str = normalized.to_string();
-        if raw != normalized_str {
-            self.suppress_events = true;
-            set_text(self.edit_freeze_secs, &normalized_str);
-            self.suppress_events = false;
+    fn normalize_numeric_controls(&mut self) {
+        let targets: &[(HWND, u64, u64, u64)] = &[
+            (self.edit_freeze_secs, 50, 15, 300),
+            (self.edit_friend_refresh, 20, 5, 300),
+            (self.edit_friend_backoff_cnt, 5, 1, 50),
+            (self.edit_friend_backoff_mins, 10, 10, 60),
+        ];
+        self.suppress_events = true;
+        for &(hwnd, default_val, min_v, max_v) in targets {
+            let raw = get_text(hwnd).trim().to_string();
+            let normalized = match raw.parse::<u64>() {
+                Ok(v) => v.clamp(min_v, max_v),
+                Err(_) => default_val,
+            };
+            let normalized_str = normalized.to_string();
+            if raw != normalized_str {
+                set_text(hwnd, &normalized_str);
+            }
         }
+        self.suppress_events = false;
         self.apply_config_change();
     }
 
@@ -528,6 +568,7 @@ unsafe extern "system" fn wnd_proc(
                     | (ID_RADIO_FRIEND_RAND, BN_CLICKED)
                     | (ID_RADIO_FRIEND_NAME, BN_CLICKED)
                     | (ID_CHK_AVOID_CONSECUTIVE, BN_CLICKED)
+                    | (ID_CHK_FRIEND_BACKOFF, BN_CLICKED)
                     | (ID_RADIO_PLAY_START, BN_CLICKED)
                     | (ID_RADIO_PLAY_CUR, BN_CLICKED)
                     | (ID_CHK_AUTO_LOG, BN_CLICKED)
@@ -541,6 +582,12 @@ unsafe extern "system" fn wnd_proc(
                     | (ID_COMBO_CLICK_MODE, CBN_SELCHANGE)
                     | (ID_COMBO_SCANNED_FRIENDS, CBN_SELCHANGE)
                     | (ID_EDIT_FRIEND_NAME, EN_CHANGE)
+                    | (ID_EDIT_FRIEND_REFRESH, EN_CHANGE)
+                    | (ID_EDIT_FRIEND_REFRESH, EN_KILLFOCUS)
+                    | (ID_EDIT_FRIEND_BACKOFF_CNT, EN_CHANGE)
+                    | (ID_EDIT_FRIEND_BACKOFF_CNT, EN_KILLFOCUS)
+                    | (ID_EDIT_FRIEND_BACKOFF_MINS, EN_CHANGE)
+                    | (ID_EDIT_FRIEND_BACKOFF_MINS, EN_KILLFOCUS)
                     | (ID_EDIT_FREEZE_SECS, EN_CHANGE)
                     | (ID_EDIT_FREEZE_SECS, EN_KILLFOCUS)
                     | (ID_BTN_SCAN_FRIENDS, BN_CLICKED)
@@ -555,9 +602,13 @@ unsafe extern "system" fn wnd_proc(
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(ui) = guard.as_mut() {
                         match (id, code) {
-                            (ID_EDIT_FREEZE_SECS, EN_KILLFOCUS) => {
-                                ui.normalize_freeze_secs_control()
-                            }
+                            (
+                                ID_EDIT_FREEZE_SECS
+                                | ID_EDIT_FRIEND_REFRESH
+                                | ID_EDIT_FRIEND_BACKOFF_CNT
+                                | ID_EDIT_FRIEND_BACKOFF_MINS,
+                                EN_KILLFOCUS,
+                            ) => ui.normalize_numeric_controls(),
                             (ID_COMBO_SCANNED_FRIENDS, _) => ui.on_pick_scanned_friend(),
                             (ID_BTN_SCAN_FRIENDS, _) => ui.controller.scan_friends_now(),
                             (ID_BTN_TOGGLE, _) => ui.toggle_running(),
@@ -569,6 +620,7 @@ unsafe extern "system" fn wnd_proc(
                                 | ID_RADIO_FRIEND_RAND
                                 | ID_RADIO_FRIEND_NAME
                                 | ID_CHK_AVOID_CONSECUTIVE
+                                | ID_CHK_FRIEND_BACKOFF
                                 | ID_RADIO_PLAY_START
                                 | ID_RADIO_PLAY_CUR
                                 | ID_CHK_AUTO_LOG
@@ -581,6 +633,9 @@ unsafe extern "system" fn wnd_proc(
                                 | ID_COMBO_RECONNECT_PLAY
                                 | ID_COMBO_CLICK_MODE
                                 | ID_EDIT_FRIEND_NAME
+                                | ID_EDIT_FRIEND_REFRESH
+                                | ID_EDIT_FRIEND_BACKOFF_CNT
+                                | ID_EDIT_FRIEND_BACKOFF_MINS
                                 | ID_EDIT_FREEZE_SECS,
                                 _,
                             ) => ui.apply_config_change(),
@@ -620,7 +675,7 @@ unsafe extern "system" fn wnd_proc(
             APP_UI.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(ui) = guard.as_mut() {
-                        ui.normalize_freeze_secs_control();
+                        ui.normalize_numeric_controls();
                         let _ = ui.read_config_from_controls().save_to_path(&ui.config_path);
                         ui.controller.stop("アプリ終了のため停止しました。");
                         set_prevent_sleep(false);
@@ -685,7 +740,7 @@ pub fn run_app() {
 
     let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     let client_w = scale(540, dpi);
-    let client_h = scale(776, dpi);
+    let client_h = scale(790, dpi);
     let mut rc = RECT {
         left: 0,
         top: 0,
@@ -748,7 +803,7 @@ pub fn run_app() {
         14,
         112,
         512,
-        156,
+        184,
         ID_TAB_MODE,
         font_bold,
         dpi,
@@ -890,6 +945,66 @@ pub fn run_app() {
         font_normal,
         dpi,
     );
+    let lbl_fr_1 = create_child(hwnd, "STATIC", "更新間隔:", SS_LEFT, 0, 28, 270, 56, 18, 0, font_normal, dpi);
+    let edit_friend_refresh = create_child(
+        hwnd,
+        "EDIT",
+        "20",
+        ES_NUMBER | ES_CENTER | WS_TABSTOP | WS_BORDER,
+        WS_EX_CLIENTEDGE,
+        86,
+        268,
+        40,
+        22,
+        ID_EDIT_FRIEND_REFRESH,
+        font_normal,
+        dpi,
+    );
+    let lbl_fr_2 = create_child(hwnd, "STATIC", "秒", SS_LEFT, 0, 130, 270, 18, 18, 0, font_normal, dpi);
+    let chk_friend_backoff = create_child(
+        hwnd,
+        "BUTTON",
+        "空振り",
+        BS_AUTOCHECKBOX | WS_TABSTOP,
+        0,
+        154,
+        269,
+        64,
+        20,
+        ID_CHK_FRIEND_BACKOFF,
+        font_normal,
+        dpi,
+    );
+    let edit_friend_backoff_cnt = create_child(
+        hwnd,
+        "EDIT",
+        "5",
+        ES_NUMBER | ES_CENTER | WS_TABSTOP | WS_BORDER,
+        WS_EX_CLIENTEDGE,
+        220,
+        268,
+        34,
+        22,
+        ID_EDIT_FRIEND_BACKOFF_CNT,
+        font_normal,
+        dpi,
+    );
+    let lbl_fb_1 = create_child(hwnd, "STATIC", "回後は", SS_LEFT, 0, 258, 270, 42, 18, 0, font_normal, dpi);
+    let edit_friend_backoff_mins = create_child(
+        hwnd,
+        "EDIT",
+        "10",
+        ES_NUMBER | ES_CENTER | WS_TABSTOP | WS_BORDER,
+        WS_EX_CLIENTEDGE,
+        302,
+        268,
+        36,
+        22,
+        ID_EDIT_FRIEND_BACKOFF_MINS,
+        font_normal,
+        dpi,
+    );
+    let lbl_fb_2 = create_child(hwnd, "STATIC", "分間隔に延長 (10〜60)", SS_LEFT, 0, 342, 270, 166, 18, 0, font_normal, dpi);
     let friend_controls = vec![
         radio_friend_rand,
         radio_friend_name,
@@ -897,6 +1012,14 @@ pub fn run_app() {
         btn_scan_friends,
         combo_scanned_friends,
         chk_avoid_consecutive,
+        lbl_fr_1,
+        edit_friend_refresh,
+        lbl_fr_2,
+        chk_friend_backoff,
+        edit_friend_backoff_cnt,
+        lbl_fb_1,
+        edit_friend_backoff_mins,
+        lbl_fb_2,
     ];
 
     // Ensure tab control sits visually behind page controls
@@ -913,8 +1036,8 @@ pub fn run_app() {
     }
 
     // Shared settings group
-    create_child(hwnd, "BUTTON", "観戦共通設定（ルーム・フレンド両対応）", BS_GROUPBOX, 0, 14, 274, 512, 276, 0, font_bold, dpi);
-    create_child(hwnd, "STATIC", "再生位置:", SS_LEFT, 0, 28, 294, 74, 18, 0, font_normal, dpi);
+    create_child(hwnd, "BUTTON", "観戦共通設定（ルーム・フレンド両対応）", BS_GROUPBOX, 0, 14, 302, 512, 276, 0, font_bold, dpi);
+    create_child(hwnd, "STATIC", "再生位置:", SS_LEFT, 0, 28, 322, 74, 18, 0, font_normal, dpi);
     let radio_play_start = create_child(
         hwnd,
         "BUTTON",
@@ -922,7 +1045,7 @@ pub fn run_app() {
         BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP,
         0,
         106,
-        292,
+        320,
         120,
         22,
         ID_RADIO_PLAY_START,
@@ -936,7 +1059,7 @@ pub fn run_app() {
         BS_AUTORADIOBUTTON | WS_TABSTOP,
         0,
         240,
-        292,
+        320,
         160,
         22,
         ID_RADIO_PLAY_CUR,
@@ -950,7 +1073,7 @@ pub fn run_app() {
         BS_AUTOCHECKBOX | WS_TABSTOP,
         0,
         28,
-        318,
+        346,
         440,
         20,
         ID_CHK_AUTO_LOG,
@@ -964,7 +1087,7 @@ pub fn run_app() {
         BS_AUTOCHECKBOX | WS_TABSTOP,
         0,
         28,
-        340,
+        368,
         440,
         20,
         ID_CHK_AUTO_SPEED,
@@ -978,14 +1101,14 @@ pub fn run_app() {
         BS_AUTOCHECKBOX | WS_TABSTOP,
         0,
         28,
-        362,
+        390,
         230,
         20,
         ID_CHK_AUTO_RECONNECT,
         font_normal,
         dpi,
     );
-    create_child(hwnd, "STATIC", "停止時間:", SS_LEFT, 0, 262, 363, 58, 18, 0, font_normal, dpi);
+    create_child(hwnd, "STATIC", "停止時間:", SS_LEFT, 0, 262, 391, 58, 18, 0, font_normal, dpi);
     let edit_freeze_secs = create_child(
         hwnd,
         "EDIT",
@@ -993,15 +1116,15 @@ pub fn run_app() {
         ES_NUMBER | ES_CENTER | WS_TABSTOP | WS_BORDER,
         WS_EX_CLIENTEDGE,
         322,
-        360,
+        388,
         46,
         22,
         ID_EDIT_FREEZE_SECS,
         font_normal,
         dpi,
     );
-    create_child(hwnd, "STATIC", "秒 (15〜300)", SS_LEFT, 0, 372, 363, 100, 18, 0, font_normal, dpi);
-    create_child(hwnd, "STATIC", "再接続時の再生位置:", SS_LEFT, 0, 44, 387, 122, 18, 0, font_normal, dpi);
+    create_child(hwnd, "STATIC", "秒 (15〜300)", SS_LEFT, 0, 372, 391, 100, 18, 0, font_normal, dpi);
+    create_child(hwnd, "STATIC", "再接続時の再生位置:", SS_LEFT, 0, 44, 415, 122, 18, 0, font_normal, dpi);
     let combo_reconnect_play = create_child(
         hwnd,
         "COMBOBOX",
@@ -1009,7 +1132,7 @@ pub fn run_app() {
         CBS_DROPDOWNLIST | CBS_HASSTRINGS | WS_TABSTOP | WS_VSCROLL,
         0,
         170,
-        384,
+        412,
         170,
         100,
         ID_COMBO_RECONNECT_PLAY,
@@ -1024,7 +1147,7 @@ pub fn run_app() {
         BS_AUTOCHECKBOX | WS_TABSTOP,
         0,
         28,
-        414,
+        442,
         472,
         20,
         ID_CHK_WAIT_ENTER,
@@ -1038,7 +1161,7 @@ pub fn run_app() {
         BS_AUTOCHECKBOX | WS_TABSTOP,
         0,
         28,
-        436,
+        464,
         472,
         20,
         ID_CHK_WAIT_POINTER,
@@ -1052,14 +1175,14 @@ pub fn run_app() {
         BS_AUTOCHECKBOX | WS_TABSTOP,
         0,
         28,
-        458,
+        486,
         440,
         20,
         ID_CHK_PREVENT_SLEEP,
         font_normal,
         dpi,
     );
-    create_child(hwnd, "STATIC", "裏画面での操作方式:", SS_LEFT, 0, 28, 484, 160, 18, 0, font_normal, dpi);
+    create_child(hwnd, "STATIC", "裏画面での操作方式:", SS_LEFT, 0, 28, 512, 160, 18, 0, font_normal, dpi);
     let combo_click_mode = create_child(
         hwnd,
         "COMBOBOX",
@@ -1067,7 +1190,7 @@ pub fn run_app() {
         CBS_DROPDOWNLIST | CBS_HASSTRINGS | WS_TABSTOP | WS_VSCROLL,
         0,
         28,
-        504,
+        532,
         482,
         120,
         ID_COMBO_CLICK_MODE,
@@ -1090,7 +1213,7 @@ pub fn run_app() {
         BS_DEFPUSHBUTTON | WS_TABSTOP,
         0,
         14,
-        558,
+        586,
         204,
         32,
         ID_BTN_TOGGLE,
@@ -1104,7 +1227,7 @@ pub fn run_app() {
         BS_PUSHBUTTON | WS_TABSTOP,
         0,
         228,
-        558,
+        586,
         148,
         32,
         ID_BTN_DIAG,
@@ -1118,7 +1241,7 @@ pub fn run_app() {
         BS_PUSHBUTTON | WS_TABSTOP,
         0,
         386,
-        558,
+        586,
         140,
         32,
         ID_BTN_CLEAR,
@@ -1127,7 +1250,7 @@ pub fn run_app() {
     );
 
     // Log view
-    create_child(hwnd, "STATIC", "動作ログ", SS_LEFT, 0, 14, 598, 120, 18, 0, font_bold, dpi);
+    create_child(hwnd, "STATIC", "動作ログ", SS_LEFT, 0, 14, 626, 120, 18, 0, font_bold, dpi);
     let edit_log = create_child(
         hwnd,
         "EDIT",
@@ -1135,9 +1258,9 @@ pub fn run_app() {
         ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL | WS_BORDER,
         WS_EX_CLIENTEDGE,
         14,
-        616,
+        644,
         512,
-        118,
+        104,
         0,
         font_normal,
         dpi,
@@ -1154,7 +1277,7 @@ pub fn run_app() {
         SS_LEFT,
         0,
         14,
-        740,
+        754,
         512,
         28,
         0,
@@ -1175,6 +1298,16 @@ pub fn run_app() {
     set_checked(radio_friend_name, config.friend_select_mode == FriendSelectMode::ByName);
     set_text(edit_friend_name, &config.target_friend_name);
     set_checked(chk_avoid_consecutive, config.avoid_consecutive_friend);
+    set_text(edit_friend_refresh, &config.friend_refresh_secs.to_string());
+    set_checked(chk_friend_backoff, config.friend_backoff_enabled);
+    set_text(
+        edit_friend_backoff_cnt,
+        &config.friend_backoff_after_count.to_string(),
+    );
+    set_text(
+        edit_friend_backoff_mins,
+        &config.friend_backoff_mins.to_string(),
+    );
 
     set_checked(radio_play_start, config.playback_mode == PlaybackMode::FromStart);
     set_checked(radio_play_cur, config.playback_mode == PlaybackMode::FromCurrent);
@@ -1225,6 +1358,10 @@ pub fn run_app() {
             btn_scan_friends,
             combo_scanned_friends,
             chk_avoid_consecutive,
+            edit_friend_refresh,
+            chk_friend_backoff,
+            edit_friend_backoff_cnt,
+            edit_friend_backoff_mins,
             scanned_friends: Vec::new(),
             radio_play_cur,
             chk_auto_log,

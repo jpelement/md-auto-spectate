@@ -329,7 +329,7 @@ fn is_confirm_bang_pink(r: u8, g: u8, b: u8) -> bool {
 
 #[inline]
 fn is_dark_btn_inner(r: u8, g: u8, b: u8) -> bool {
-    r < 18 && g < 18 && b < 18
+    r < 24 && g < 24 && b < 24
 }
 
 fn region_ratio<F>(frame: &Frame, rect: &ContentRect, x0: f64, y0: f64, x1: f64, y1: f64, pred: F) -> f64
@@ -412,6 +412,35 @@ fn yellow_text_x_span(
             let nx = x0 + (x1 - x0) * (gx as f64 + 0.5) / gw as f64;
             let (r, g, b) = rect.sample_rgb(frame, nx, ny);
             if is_yellow(r, g, b) {
+                min_gx = Some(min_gx.map_or(gx, |m| m.min(gx)));
+                max_gx = Some(max_gx.map_or(gx, |m| m.max(gx)));
+            }
+        }
+    }
+    match (min_gx, max_gx) {
+        (Some(a), Some(b)) => Some((b - a) as f64 / gw as f64 * (x1 - x0)),
+        _ => None,
+    }
+}
+
+fn white_text_x_span(
+    frame: &Frame,
+    rect: &ContentRect,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+) -> Option<f64> {
+    let gw = 96usize;
+    let gh = 24usize;
+    let mut min_gx: Option<usize> = None;
+    let mut max_gx: Option<usize> = None;
+    for gy in 0..gh {
+        let ny = y0 + (y1 - y0) * (gy as f64 + 0.5) / gh as f64;
+        for gx in 0..gw {
+            let nx = x0 + (x1 - x0) * (gx as f64 + 0.5) / gw as f64;
+            let (r, g, b) = rect.sample_rgb(frame, nx, ny);
+            if r > 170 && g > 170 && b > 170 {
                 min_gx = Some(min_gx.map_or(gx, |m| m.min(gx)));
                 max_gx = Some(max_gx.map_or(gx, |m| m.max(gx)));
             }
@@ -896,6 +925,7 @@ pub enum ScreenState {
     NoticeOkDialog,
     GameSettings,
     EndSpectateConfirm,
+    ServerErrorRetry,
     Finished,
     InDuel {
         log_state: LogButtonState,
@@ -929,6 +959,7 @@ impl ScreenState {
             ScreenState::NoticeOkDialog => "通知ダイアログ（OK）",
             ScreenState::GameSettings => "ゲーム設定画面",
             ScreenState::EndSpectateConfirm => "観戦終了確認ダイアログ",
+            ScreenState::ServerErrorRetry => "サーバーエラー（リトライ）",
             ScreenState::Finished => "デュエル終了画面",
             ScreenState::InDuel {
                 log_state,
@@ -961,6 +992,7 @@ impl ScreenState {
             ScreenState::NoticeOkDialog => 8,
             ScreenState::GameSettings => 9,
             ScreenState::EndSpectateConfirm => 10,
+            ScreenState::ServerErrorRetry => 11,
             ScreenState::Unknown => 0,
         }
     }
@@ -1013,6 +1045,10 @@ impl ScreenState {
     }
 
     pub fn end_spectate_confirm_yes_click() -> (f64, f64) {
+        (0.595, 0.600)
+    }
+
+    pub fn server_error_retry_click() -> (f64, f64) {
         (0.595, 0.600)
     }
 }
@@ -1109,10 +1145,10 @@ pub fn detect_screen(frame: &Frame) -> DetectionResult {
         }
     }
 
-    // 2c. EndSpectateConfirm ("! 観戦終了 / 観戦を終了しますか？" modal)
+    // 2c. EndSpectateConfirm ("! 観戦終了 / キャンセル | はい") vs ServerErrorRetry ("! エラー / 再起動 | リトライ")
     // Strictly separated from leave-table 2-button dialog by pink `!` icon, blue divider, and lower dark buttons.
     if side_l_luma < 48.0 && side_r_luma < 48.0 {
-        let ec_bng = region_ratio(frame, &rect, 0.450, 0.365, 0.488, 0.415, is_confirm_bang_pink);
+        let ec_bng = region_ratio(frame, &rect, 0.450, 0.365, 0.492, 0.415, is_confirm_bang_pink);
         let ec_bl = region_ratio(frame, &rect, 0.280, 0.445, 0.720, 0.462, is_blue_line);
         let ec_lbt = region_ratio(frame, &rect, 0.330, 0.580, 0.480, 0.625, is_dark_btn_inner);
         let ec_rbt = region_ratio(frame, &rect, 0.520, 0.580, 0.670, 0.625, is_dark_btn_inner);
@@ -1123,10 +1159,22 @@ pub fn detect_screen(frame: &Frame) -> DetectionResult {
             && (ec_lbt >= 0.70 || ec_lbt_glow >= 0.08)
             && (ec_rbt >= 0.70 || ec_rbt_glow >= 0.08)
         {
-            return DetectionResult {
-                rect,
-                state: ScreenState::EndSpectateConfirm,
+            let left_span =
+                yellow_text_x_span(frame, &rect, 0.340, 0.585, 0.470, 0.620).unwrap_or(0.0);
+            let right_span =
+                yellow_text_x_span(frame, &rect, 0.530, 0.585, 0.660, 0.620).unwrap_or(0.0);
+            let hdr_span =
+                white_text_x_span(frame, &rect, 0.488, 0.370, 0.570, 0.412).unwrap_or(0.0);
+            let state = if right_span >= 0.030
+                && left_span <= 0.044
+                && right_span > left_span
+                && hdr_span <= 0.045
+            {
+                ScreenState::ServerErrorRetry
+            } else {
+                ScreenState::EndSpectateConfirm
             };
+            return DetectionResult { rect, state };
         }
     }
 
@@ -1744,6 +1792,28 @@ mod tests {
                     r.rect
                 );
             }
+
+            // server_error_retry ("! エラー / ゲームサーバーからの応答がありませんでした / 再起動 | リトライ")
+            let f = load_ppm_as_frame(&dir.join(format!("server_error_retry_{}.ppm", v)));
+            let r = detect_screen(&f);
+            assert!(
+                matches!(r.state, ScreenState::ServerErrorRetry),
+                "server_error_retry {} got {:?} (rect={:?})",
+                v,
+                r.state,
+                r.rect
+            );
+
+            // notice_ok_room (stream-captured "観戦できません / OK" over Room Match)
+            let f = load_ppm_as_frame(&dir.join(format!("notice_ok_room_{}.ppm", v)));
+            let r = detect_screen(&f);
+            assert!(
+                matches!(r.state, ScreenState::NoticeOkDialog),
+                "notice_ok_room {} got {:?} (rect={:?})",
+                v,
+                r.state,
+                r.rect
+            );
         }
 
         // Live 1920x1080 room (real Master Duel capture)
