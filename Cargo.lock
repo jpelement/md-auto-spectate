@@ -4,4 +4,4 @@ version = 4
 
 [[package]]
 name = "md_auto_spectate"
-version = "1.4.0"
+version = "1.4.1"

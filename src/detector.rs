@@ -212,6 +212,26 @@ const TPL_LOG_OPEN: [u32; TPL_LOG_H] = [
     0x000008, // ...#..........
 ];
 
+// 12x14 binary template extracted from Duel Finished user-data (profile card) button
+const TPL_USER_DATA_W: usize = 12;
+const TPL_USER_DATA_H: usize = 14;
+const TPL_USER_DATA: [u32; TPL_USER_DATA_H] = [
+    0x03FC, // ..########..
+    0x0602, // .#.......##.
+    0x0402, // .#........#.
+    0x0602, // .#.......##.
+    0x040A, // .#.#......#.
+    0x07CA, // .#.#..#####.
+    0x07FA, // .#.########.
+    0x07FE, // .##########.
+    0x0402, // .#........#.
+    0x07FE, // .##########.
+    0x0402, // .#........#.
+    0x07FE, // .##########.
+    0x07FE, // .##########.
+    0x0000, // ............
+];
+
 #[inline]
 fn is_yellow(r: u8, g: u8, b: u8) -> bool {
     r > 130 && g > 140 && b < 115
@@ -220,6 +240,16 @@ fn is_yellow(r: u8, g: u8, b: u8) -> bool {
 #[inline]
 fn is_lime(r: u8, g: u8, b: u8) -> bool {
     r > 150 && g > 160 && b < 90
+}
+
+#[inline]
+fn is_glow_lime(r: u8, g: u8, b: u8) -> bool {
+    g > 130 && (g as i32 - b as i32) > 35 && r > 70
+}
+
+#[inline]
+fn is_bright_white(r: u8, g: u8, b: u8) -> bool {
+    r > 175 && g > 175 && b > 175
 }
 
 #[inline]
@@ -1063,13 +1093,14 @@ pub fn detect_screen(frame: &Frame) -> DetectionResult {
         let ok_txt = region_ratio(frame, &rect, 0.484, 0.531, 0.516, 0.558, |r, g, b| {
             is_yellow(r, g, b) || is_white(r, g, b)
         });
+        let mid_bot_glow = region_ratio(frame, &rect, 0.425, 0.562, 0.575, 0.574, is_glow_lime);
         if panel_t >= 0.55
             && fl_blue >= 0.70
             && fr_blue >= 0.70
-            && mid_blk >= 0.70
             && lime_l2 < 0.03
             && lime_r2 < 0.03
-            && (lime_c1 >= 0.06 || ok_txt >= 0.03)
+            && ((mid_blk >= 0.70 && (lime_c1 >= 0.06 || ok_txt >= 0.03))
+                || (mid_bot_glow >= 0.08 && ok_txt >= 0.03))
         {
             return DetectionResult {
                 rect,
@@ -1085,7 +1116,13 @@ pub fn detect_screen(frame: &Frame) -> DetectionResult {
         let ec_bl = region_ratio(frame, &rect, 0.280, 0.445, 0.720, 0.462, is_blue_line);
         let ec_lbt = region_ratio(frame, &rect, 0.330, 0.580, 0.480, 0.625, is_dark_btn_inner);
         let ec_rbt = region_ratio(frame, &rect, 0.520, 0.580, 0.670, 0.625, is_dark_btn_inner);
-        if ec_bng >= 0.12 && ec_bl >= 0.08 && ec_lbt >= 0.70 && ec_rbt >= 0.70 {
+        let ec_lbt_glow = region_ratio(frame, &rect, 0.330, 0.620, 0.480, 0.634, is_glow_lime);
+        let ec_rbt_glow = region_ratio(frame, &rect, 0.520, 0.620, 0.670, 0.634, is_glow_lime);
+        if ec_bng >= 0.12
+            && ec_bl >= 0.08
+            && (ec_lbt >= 0.70 || ec_lbt_glow >= 0.08)
+            && (ec_rbt >= 0.70 || ec_rbt_glow >= 0.08)
+        {
             return DetectionResult {
                 rect,
                 state: ScreenState::EndSpectateConfirm,
@@ -1093,16 +1130,54 @@ pub fn detect_screen(frame: &Frame) -> DetectionResult {
         }
     }
 
-    // 3. Finished ("FINISHED" + OK button)
+    // 3. Finished ("FINISHED" + symmetric user-data buttons + OK button, hover-immune)
     let gear_cyan = region_ratio(frame, &rect, 0.012, 0.025, 0.052, 0.090, is_cyan);
-    let ok_dark = region_ratio(frame, &rect, 0.375, 0.873, 0.625, 0.922, is_very_dark);
-    let ok_lime = region_ratio(frame, &rect, 0.364, 0.869, 0.386, 0.896, is_lime);
-    let ok_txt = region_ratio(frame, &rect, 0.480, 0.882, 0.520, 0.914, is_yellow);
-    if gear_cyan < 0.12 && ok_dark >= 0.65 && ok_lime >= 0.06 && ok_txt >= 0.015 {
-        return DetectionResult {
-            rect,
-            state: ScreenState::Finished,
-        };
+    if gear_cyan < 0.12 {
+        let ud_ncc_l = max_shifted_ncc(
+            frame,
+            &rect,
+            0.374,
+            0.761,
+            0.398,
+            0.811,
+            &TPL_USER_DATA,
+            TPL_USER_DATA_W,
+            TPL_USER_DATA_H,
+            0.002,
+            &is_bright_white,
+        );
+        let ud_ncc_r = max_shifted_ncc(
+            frame,
+            &rect,
+            0.602,
+            0.761,
+            0.626,
+            0.811,
+            &TPL_USER_DATA,
+            TPL_USER_DATA_W,
+            TPL_USER_DATA_H,
+            0.002,
+            &is_bright_white,
+        );
+        let ud_dk_l = region_ratio(frame, &rect, 0.365, 0.752, 0.407, 0.819, is_very_dark);
+        let ud_dk_r = region_ratio(frame, &rect, 0.593, 0.752, 0.635, 0.819, is_very_dark);
+        let userdata_both = ud_ncc_l >= 0.48 && ud_ncc_r >= 0.48 && ud_dk_l >= 0.35 && ud_dk_r >= 0.35;
+
+        let ok_dark = region_ratio(frame, &rect, 0.375, 0.873, 0.625, 0.922, is_very_dark);
+        let ok_lime = region_ratio(frame, &rect, 0.364, 0.869, 0.386, 0.896, is_lime);
+        let ok_txt = region_ratio(frame, &rect, 0.480, 0.882, 0.520, 0.914, is_yellow);
+        let ok_unhovered = ok_dark >= 0.65 && ok_lime >= 0.06 && ok_txt >= 0.015;
+
+        let ok_top_glow = region_ratio(frame, &rect, 0.375, 0.866, 0.625, 0.880, is_glow_lime);
+        let ok_bot_glow = region_ratio(frame, &rect, 0.375, 0.916, 0.625, 0.930, is_glow_lime);
+        let ok_hovered_glow = ok_top_glow >= 0.06 && ok_bot_glow >= 0.08 && ok_txt >= 0.025;
+
+        if userdata_both || ok_unhovered || ok_hovered_glow {
+            return DetectionResult {
+                rect,
+                state: ScreenState::Finished,
+            };
+        }
     }
 
     // 3. InDuel (top-left gear + bottom-right 'i' & log circular buttons)
@@ -1655,6 +1730,20 @@ mod tests {
                 r.state,
                 r.rect
             );
+
+            // finished_hover1 & finished_hover2 (real hovered OK button screenshots)
+            for hover_name in ["finished_hover1", "finished_hover2"] {
+                let f = load_ppm_as_frame(&dir.join(format!("{}_{}.ppm", hover_name, v)));
+                let r = detect_screen(&f);
+                assert!(
+                    matches!(r.state, ScreenState::Finished),
+                    "{} {} got {:?} (rect={:?})",
+                    hover_name,
+                    v,
+                    r.state,
+                    r.rect
+                );
+            }
         }
 
         // Live 1920x1080 room (real Master Duel capture)
@@ -1847,6 +1936,73 @@ mod tests {
                 let s2 = DuelBoardSnapshot::capture(&f2, &r2, false);
                 assert!(s1.has_significant_change(&s2));
             }
+        }
+    }
+
+    #[test]
+    fn finished_and_dialogs_detected_when_hovered() {
+        let paint_rect = |f: &mut Frame, x0: f64, y0: f64, x1: f64, y1: f64, rgb: (u8, u8, u8)| {
+            let px0 = (x0 * f.width as f64) as usize;
+            let px1 = ((x1 * f.width as f64) as usize).min(f.width);
+            let py0 = (y0 * f.height as f64) as usize;
+            let py1 = ((y1 * f.height as f64) as usize).min(f.height);
+            for py in py0..py1 {
+                for px in px0..px1 {
+                    let idx = (py * f.width + px) * 4;
+                    f.bgra[idx] = rgb.2;
+                    f.bgra[idx + 1] = rgb.1;
+                    f.bgra[idx + 2] = rgb.0;
+                }
+            }
+        };
+
+        // Synthetic translucent + glowing-lime-outline OK button on Finished screen
+        let w = 320usize;
+        let h = 180usize;
+        let mut syn = Frame {
+            width: w,
+            height: h,
+            bgra: vec![40u8; w * h * 4],
+        };
+        for p in syn.bgra.chunks_exact_mut(4) {
+            p[0] = 60;
+            p[1] = 70;
+            p[2] = 50;
+            p[3] = 255;
+        }
+        paint_rect(&mut syn, 0.375, 0.866, 0.625, 0.880, (140, 220, 40));
+        paint_rect(&mut syn, 0.375, 0.916, 0.625, 0.930, (140, 220, 40));
+        paint_rect(&mut syn, 0.485, 0.886, 0.515, 0.910, (230, 230, 80));
+        assert!(matches!(detect_screen(&syn).state, ScreenState::Finished));
+
+        let Ok(dir_str) = std::env::var("MD_TEST_PPM_DIR") else {
+            return;
+        };
+        let dir = Path::new(&dir_str);
+
+        // NoticeOkDialog with hovered translucent OK + glowing lime bottom border
+        let p_notice = dir.join("notice_ok_1920x1080.ppm");
+        if p_notice.exists() {
+            let mut f = load_ppm_as_frame(&p_notice);
+            paint_rect(&mut f, 0.425, 0.522, 0.575, 0.562, (60, 80, 90));
+            paint_rect(&mut f, 0.493, 0.539, 0.504, 0.549, (230, 230, 80));
+            paint_rect(&mut f, 0.425, 0.562, 0.575, 0.574, (140, 220, 40));
+            assert!(matches!(
+                detect_screen(&f).state,
+                ScreenState::NoticeOkDialog
+            ));
+        }
+
+        // EndSpectateConfirm with hovered translucent はい + glowing lime bottom border
+        let p_ec = dir.join("end_confirm_1920x1080.ppm");
+        if p_ec.exists() {
+            let mut f = load_ppm_as_frame(&p_ec);
+            paint_rect(&mut f, 0.520, 0.580, 0.670, 0.620, (55, 70, 80));
+            paint_rect(&mut f, 0.520, 0.620, 0.670, 0.634, (140, 220, 40));
+            assert!(matches!(
+                detect_screen(&f).state,
+                ScreenState::EndSpectateConfirm
+            ));
         }
     }
 }
